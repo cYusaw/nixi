@@ -1000,7 +1000,7 @@ fn gc_pins_flake_roots_sweeps_stale_origins_and_reports_dry_run_and_freed_bytes(
     // Replace runtime/current/bin/nix with a stub handling `develop --profile` and `store gc`.
     let nix_bin = nixi_home.join("runtime/current/bin/nix");
     let stub = format!(
-        "#!/bin/sh\necho \"$*\" >> \"{log}\"\nif [ \"$1\" = \"develop\" ]; then\n  exit 0\nfi\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  if [ \"$3\" = \"--dry-run\" ]; then\n    echo \"/nix/store/zzz999-garbage\"\n    exit 0\n  fi\n  rm -rf /nix/store/zzz999-garbage \"{garbage}\"\n  exit 0\nfi\nexit 1\n",
+        "#!/bin/sh\necho \"$*\" >> \"{log}\"\nif [ \"$1\" = \"develop\" ]; then\n  exit 0\nfi\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  if [ \"$3\" = \"--dry-run\" ]; then\n    echo \"/nix/store/zzz999-garbage\"\n    exit 0\n  fi\n  rm -rf /nix/store/zzz999-garbage \"{garbage}\"\n  echo \"1 store paths deleted, 4.00 KiB freed\"\n  exit 0\nfi\nexit 1\n",
         log = log_file.display(),
         garbage = garbage.display()
     );
@@ -1591,5 +1591,111 @@ fn gc_pins_multiple_flakes_in_parallel_deduplicates_preserves_order_and_aborts_o
     assert!(
         !fail_calls.contains("store gc"),
         "nix store gc must not run after a pin failure:\n{fail_calls}"
+    );
+}
+
+#[test]
+fn doctor_and_gc_avoid_full_store_walks_on_populated_store() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let nixi_home = dir.path().join("nixi-home");
+    fs::create_dir_all(&home).unwrap();
+
+    // Bootstrap nixi_home.
+    let init = Command::new(NIXI_BIN)
+        .args(["nix", "--version"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(init.status.code(), Some(0));
+
+    // Populate a synthetic multi-thousand-file store (50 dirs * 50 files * 64 B = 160_000 B).
+    let store_dir = nixi_home.join("store");
+    let payload = [b'x'; 64];
+    for i in 0..50 {
+        let pkg_dir = store_dir.join(format!("pkg-{i:04}"));
+        fs::create_dir_all(&pkg_dir).unwrap();
+        for j in 0..50 {
+            fs::write(pkg_dir.join(format!("file-{j:03}.dat")), payload).unwrap();
+        }
+    }
+
+    // 1. Plain-text doctor succeeds without needing store_bytes.
+    let doc_text = Command::new(NIXI_BIN)
+        .arg("doctor")
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .output()
+        .unwrap();
+    let doc_text_out = String::from_utf8_lossy(&doc_text.stdout);
+    assert!(
+        doc_text_out.contains("nixi doctor"),
+        "stdout: {doc_text_out}"
+    );
+
+    // 2. JSON doctor computes exact store_bytes across all 2,500 files.
+    let doc_json = Command::new(NIXI_BIN)
+        .args(["doctor", "--json"])
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .output()
+        .unwrap();
+    let doc_json_out = String::from_utf8_lossy(&doc_json.stdout);
+    assert!(
+        doc_json_out.contains("\"store_bytes\": 160000"),
+        "expected exact store_bytes in doctor --json:\n{doc_json_out}"
+    );
+
+    // 3. Live GC with zero deleted paths reports 0 bytes immediately.
+    let nix_bin = nixi_home.join("runtime/current/bin/nix");
+    fs::write(
+        &nix_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  echo \"0 store paths deleted, 0.00 MiB freed\"\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let gc_zero = Command::new(NIXI_BIN)
+        .args(["gc", "--json"])
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(gc_zero.status.code(), Some(0));
+    let gc_zero_out = String::from_utf8_lossy(&gc_zero.stdout);
+    assert!(
+        gc_zero_out.contains("\"reclaimed_bytes\": 0")
+            && gc_zero_out.contains("\"reclaimed_paths\": 0"),
+        "stdout: {gc_zero_out}"
+    );
+
+    // 4. Live GC parses Nix's freed-byte summary without walking the store.
+    fs::write(
+        &nix_bin,
+        "#!/bin/sh\nif [ \"$1\" = \"store\" ] && [ \"$2\" = \"gc\" ]; then\n  echo \"2 store paths deleted, 1.50 MiB freed\"\n  exit 0\nfi\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&nix_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let gc_parsed = Command::new(NIXI_BIN)
+        .args(["gc", "--json"])
+        .current_dir(dir.path())
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env_remove("NIXI_ENGINE")
+        .output()
+        .unwrap();
+    assert_eq!(gc_parsed.status.code(), Some(0));
+    let gc_parsed_out = String::from_utf8_lossy(&gc_parsed.stdout);
+    assert!(
+        gc_parsed_out.contains("\"reclaimed_bytes\": 1572864")
+            && gc_parsed_out.contains("\"reclaimed_paths\": 2"),
+        "stdout: {gc_parsed_out}"
     );
 }
