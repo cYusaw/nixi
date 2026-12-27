@@ -1,5 +1,6 @@
 //! Safe flake-aware Nix store garbage collection (`nixi gc [--keep-flake <ref>...] [--dry-run] [--json] [--verbose]`).
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
@@ -18,6 +19,7 @@ use nixi_store::bootstrap::ensure_bootstrapped;
 use nixi_store::dev_env::resolve_local_flake_dir;
 use sha2::{Digest, Sha256};
 
+use crate::parallel::map_bounded;
 use crate::payload;
 
 /// Parsed arguments for `nixi gc`.
@@ -264,6 +266,69 @@ fn json_str(s: &str) -> String {
     out
 }
 
+struct PinJob<'a> {
+    flake_ref: &'a str,
+    profile_path: PathBuf,
+}
+
+struct PinEntry<'a> {
+    flake_ref: &'a str,
+    stem: String,
+    origin_dir: Option<PathBuf>,
+    profile_path: PathBuf,
+    job_idx: usize,
+}
+
+enum PinStatus {
+    Success,
+    Failed,
+    SpawnError(Option<NixiError>),
+}
+
+struct PinOutcome {
+    stderr: Vec<u8>,
+    status: PinStatus,
+}
+
+fn run_pin_gc_root(current_exe: &Path, job: &PinJob<'_>) -> PinOutcome {
+    let mut cmd = Command::new(current_exe);
+    cmd.args([
+        OsString::from("nix"),
+        OsString::from("develop"),
+        OsString::from(job.flake_ref),
+        OsString::from("--profile"),
+        job.profile_path.as_os_str().to_os_string(),
+        OsString::from("--command"),
+        OsString::from("true"),
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(e) => {
+            return PinOutcome {
+                stderr: Vec::new(),
+                status: PinStatus::SpawnError(Some(
+                    NixiError::general(format!("failed to pin GC root for '{}'", job.flake_ref))
+                        .with_detail(e.to_string()),
+                )),
+            };
+        }
+    };
+    if !output.status.success() {
+        return PinOutcome {
+            stderr: output.stderr,
+            status: PinStatus::Failed,
+        };
+    }
+    PinOutcome {
+        stderr: output.stderr,
+        status: PinStatus::Success,
+    }
+}
+
 fn count_dir_entries(dir: &Path) -> usize {
     fs::read_dir(dir).map(|it| it.count()).unwrap_or(0)
 }
@@ -334,50 +399,91 @@ pub fn run_gc(
                 ))
                 .with_detail(e.to_string())
             })?;
+            let mut pin_entries = Vec::with_capacity(effective_keep.len());
+            let mut unique_jobs: Vec<PinJob<'_>> = Vec::new();
+            let mut job_index_by_stem: HashMap<String, usize> = HashMap::new();
             for flake_ref in &effective_keep {
                 let (stem, origin_dir) = gcroot_stem(flake_ref, &cwd);
                 let profile_path = gcroots_dir.join(&stem);
-                let mut cmd = Command::new(&current_exe);
-                cmd.args([
-                    OsString::from("nix"),
-                    OsString::from("develop"),
-                    OsString::from(flake_ref),
-                    OsString::from("--profile"),
-                    profile_path.as_os_str().to_os_string(),
-                    OsString::from("--command"),
-                    OsString::from("true"),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(if args.json {
-                    Stdio::piped()
+                let job_idx = if let Some(&existing_idx) = job_index_by_stem.get(&stem) {
+                    existing_idx
                 } else {
-                    Stdio::inherit()
+                    let idx = unique_jobs.len();
+                    job_index_by_stem.insert(stem.clone(), idx);
+                    unique_jobs.push(PinJob {
+                        flake_ref,
+                        profile_path: profile_path.clone(),
+                    });
+                    idx
+                };
+                pin_entries.push(PinEntry {
+                    flake_ref,
+                    stem,
+                    origin_dir,
+                    profile_path,
+                    job_idx,
                 });
-                let output = cmd.output().map_err(|e| {
-                    NixiError::general(format!("failed to pin GC root for '{flake_ref}'"))
-                        .with_detail(e.to_string())
-                })?;
-                if !output.status.success() {
-                    if args.json && !output.stderr.is_empty() {
-                        let _ = stderr.write_all(&output.stderr);
-                    }
+            }
+
+            let mut outcomes = map_bounded(&unique_jobs, |job| run_pin_gc_root(&current_exe, job));
+
+            // Abort before `nix store gc` if any pin failed, reporting the first failure in
+            // original `effective_keep` order.
+            for entry in &pin_entries {
+                let Some(outcome) = outcomes.get_mut(entry.job_idx) else {
                     return Err(NixiError::general(format!(
-                        "failed to pin GC root for '{flake_ref}' (aborting GC to protect active devShells)"
+                        "missing pin outcome for '{}'",
+                        entry.flake_ref
                     )));
+                };
+                match &mut outcome.status {
+                    PinStatus::Success => {}
+                    PinStatus::Failed => {
+                        if !outcome.stderr.is_empty() {
+                            let _ = stderr.write_all(&outcome.stderr);
+                            outcome.stderr.clear();
+                        }
+                        return Err(NixiError::general(format!(
+                            "failed to pin GC root for '{}' (aborting GC to protect active devShells)",
+                            entry.flake_ref
+                        )));
+                    }
+                    PinStatus::SpawnError(err) => {
+                        return Err(err.take().unwrap_or_else(|| {
+                            NixiError::general(format!(
+                                "failed to pin GC root for '{}'",
+                                entry.flake_ref
+                            ))
+                        }));
+                    }
                 }
-                if let Some(dir) = origin_dir {
-                    let origin_file = gcroots_dir.join(format!("{stem}.origin"));
+            }
+
+            let mut written_origins = vec![false; unique_jobs.len()];
+            for entry in &pin_entries {
+                if !args.json
+                    && let Some(outcome) = outcomes.get_mut(entry.job_idx)
+                    && !outcome.stderr.is_empty()
+                {
+                    let _ = stderr.write_all(&outcome.stderr);
+                    outcome.stderr.clear();
+                }
+                if let Some(dir) = &entry.origin_dir
+                    && let Some(written) = written_origins.get_mut(entry.job_idx)
+                    && !*written
+                {
+                    let origin_file = gcroots_dir.join(format!("{}.origin", entry.stem));
                     let content = format!("{}\n", dir.display());
                     let _ = atomic_write_file(&origin_file, content.as_bytes(), 0o600, false);
+                    *written = true;
                 }
                 if !args.json {
                     let _ = writeln_pipe_safe(
                         stdout,
                         &format!(
                             "Pinned GC root '{}' -> {}",
-                            flake_ref,
-                            profile_path.display()
+                            entry.flake_ref,
+                            entry.profile_path.display()
                         ),
                     );
                 }
