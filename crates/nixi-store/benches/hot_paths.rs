@@ -1,3 +1,4 @@
+use std::fs;
 use std::hint::black_box;
 use std::io;
 
@@ -6,7 +7,10 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use nixi_core::nixbase32::{base64_decode, base64_encode, decode_nixbase32, encode_nixbase32};
 use nixi_store::archive::{ExtractLimits, extract_tar_gz_hardened};
-use nixi_store::bundler::{sanitize_dev_env_script, scan_store_references};
+use nixi_store::bundler::{
+    BundleMode, build_single_file_bundle, materialize_bundle_to_cas, read_bundle_manifest,
+    sanitize_dev_env_script, scan_store_references,
+};
 use nixi_store::nar::{NarBuilder, NarTestEntry, rewrite_nar_stream};
 use tar::{Builder, Header};
 
@@ -87,6 +91,90 @@ fn bench_encodings(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_partial_miss_cas_materialization(c: &mut Criterion) {
+    let Ok(dir) = tempfile::tempdir() else {
+        return;
+    };
+    let stub = dir.path().join("stub");
+    if fs::write(&stub, b"BENCH_STUB_BINARY").is_err() {
+        return;
+    }
+
+    let store = dir.path().join("store");
+    let mut store_paths = Vec::with_capacity(17);
+    let payload = vec![b'X'; 4 * 1024];
+
+    for i in 0..16usize {
+        let name = format!("{i:032x}-shared-dep-{i:02}");
+        let pkg_dir = store.join(&name).join("lib");
+        if fs::create_dir_all(&pkg_dir).is_err() {
+            return;
+        }
+        for j in 0..8usize {
+            if fs::write(pkg_dir.join(format!("mod_{j:02}.so")), &payload).is_err() {
+                return;
+            }
+        }
+        store_paths.push(name);
+    }
+
+    let missing_name = "ffffffffffffffffffffffffffffffff-app-missing".to_string();
+    let app_dir = store.join(&missing_name).join("bin");
+    if fs::create_dir_all(&app_dir).is_err()
+        || fs::write(app_dir.join("app"), b"#!/bin/sh\necho ok\n").is_err()
+    {
+        return;
+    }
+    store_paths.push(missing_name.clone());
+
+    let bundle_path = dir.path().join("partial-miss-bundle");
+    if build_single_file_bundle(
+        &stub,
+        &store,
+        &store_paths,
+        BundleMode::App {
+            entrypoint: format!("{missing_name}/bin/app"),
+        },
+        &bundle_path,
+    )
+    .is_err()
+    {
+        return;
+    }
+
+    let Ok(Some((_, manifest))) = read_bundle_manifest(&bundle_path) else {
+        return;
+    };
+
+    let cas_dir = dir.path().join("cas");
+    if materialize_bundle_to_cas(&bundle_path, &manifest, &cas_dir).is_err() {
+        return;
+    }
+
+    let mut group = c.benchmark_group("bundler");
+    group.sample_size(20);
+    group.bench_function(
+        "partial_miss_cas_materialization_16_cached_1_missing",
+        |b| {
+            b.iter_batched(
+                || {
+                    let _ = fs::remove_dir_all(cas_dir.join(&missing_name));
+                },
+                |()| {
+                    let res = materialize_bundle_to_cas(
+                        black_box(&bundle_path),
+                        black_box(&manifest),
+                        black_box(&cas_dir),
+                    );
+                    let _ = black_box(res);
+                },
+                BatchSize::PerIteration,
+            );
+        },
+    );
+    group.finish();
+}
+
 fn build_multi_file_tar_gz(file_count: usize, file_size: usize) -> io::Result<Vec<u8>> {
     let enc = GzEncoder::new(Vec::new(), Compression::fast());
     let mut builder = Builder::new(enc);
@@ -145,6 +233,7 @@ criterion_group!(
     bench_nar_rewrite,
     bench_bundler_hot_paths,
     bench_encodings,
+    bench_partial_miss_cas_materialization,
     bench_archive_extraction
 );
 criterion_main!(benches);
