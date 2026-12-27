@@ -252,7 +252,8 @@ fn validate_link_target(entry_rel: &Path, target: &Path, is_hardlink: bool) -> R
 /// Extracts a `.tar.gz` stream into `staging_root` enforcing all `specs/01` §3 security invariants.
 ///
 /// The caller should wrap `staging_root` in [`StagingGuard`] so partial extractions are removed
-/// on error or signal interruption.
+/// on error or signal interruption. Individual extracted files are not `fsync`ed; callers handle
+/// publication durability (such as directory `fsync_dir` and atomic `rename(2)`).
 pub fn extract_tar_gz_hardened<R: Read>(
     reader: R,
     staging_root: &Path,
@@ -349,10 +350,7 @@ pub fn extract_tar_gz_hardened<R: Read>(
                             .with_detail(e.to_string())
                     }
                 })?;
-                out_file.sync_all().map_err(|e| {
-                    NixiError::general(format!("failed to fsync '{}'", dest.display()))
-                        .with_detail(e.to_string())
-                })?;
+                drop(out_file);
                 fs::set_permissions(&dest, fs::Permissions::from_mode(safe_mode)).map_err(|e| {
                     NixiError::general(format!("failed to set mode on '{}'", dest.display()))
                         .with_detail(e.to_string())
@@ -583,5 +581,43 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err2.exit_code(), exit_code::SECURITY);
+    }
+
+    #[test]
+    fn extracts_many_regular_files_with_contents_and_masked_modes() {
+        const FILE_COUNT: usize = 120;
+        let raw_modes = [0o4755u32, 0o2644, 0o1750, 0o0640, 0o0755];
+
+        let archive = build_tar_gz(|b| {
+            for i in 0..FILE_COUNT {
+                let body = format!("payload-{i:04}-{}", "a".repeat((i % 17) * 16));
+                let mut h = Header::new_gnu();
+                h.set_size(body.len() as u64);
+                h.set_mode(raw_modes[i % raw_modes.len()]);
+                h.set_cksum();
+                b.append_data(
+                    &mut h,
+                    format!("sub_{}/file_{i:04}.txt", i % 6),
+                    body.as_bytes(),
+                )
+                .unwrap();
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let count =
+            extract_tar_gz_hardened(&archive[..], tmp.path(), ExtractLimits::default()).unwrap();
+        assert_eq!(count, FILE_COUNT);
+
+        for i in 0..FILE_COUNT {
+            let path = tmp.path().join(format!("sub_{}/file_{i:04}.txt", i % 6));
+            let expected_body = format!("payload-{i:04}-{}", "a".repeat((i % 17) * 16));
+            let actual_body = fs::read_to_string(&path).unwrap();
+            assert_eq!(actual_body, expected_body);
+
+            let actual_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+            let expected_mode = raw_modes[i % raw_modes.len()] & 0o0777;
+            assert_eq!(actual_mode, expected_mode);
+        }
     }
 }
