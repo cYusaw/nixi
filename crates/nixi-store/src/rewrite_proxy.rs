@@ -23,7 +23,7 @@ use nixi_core::error::{NixiError, Result};
 use nixi_core::nixbase32::hex_encode;
 use nixi_platform::fs::is_pid_alive;
 use nixi_platform::network::{
-    HttpsGetError, PROXY_CONNECT_TIMEOUT, PROXY_IDLE_TIMEOUT, https_get_bytes, https_get_stream,
+    HttpsClient, HttpsGetError, PROXY_CONNECT_TIMEOUT, PROXY_IDLE_TIMEOUT,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use ruzstd::decoding::StreamingDecoder;
@@ -140,6 +140,7 @@ struct SharedState {
     ca_bundle: Option<PathBuf>,
     max_nar_bytes: u64,
     signer: SessionSigningKey,
+    https_client: HttpsClient,
     shutdown: AtomicBool,
     seq: AtomicU64,
     staged_nars: Mutex<HashMap<String, StagedNar>>,
@@ -188,6 +189,7 @@ impl RewriteProxy {
             ca_bundle: config.ca_bundle,
             max_nar_bytes: config.max_nar_bytes,
             signer,
+            https_client: HttpsClient::new(),
             shutdown: AtomicBool::new(false),
             seq: AtomicU64::new(0),
             staged_nars: Mutex::new(HashMap::new()),
@@ -612,7 +614,7 @@ fn fetch_and_verify_upstream_narinfo(
             continue;
         }
         let narinfo_url = format!("{base}/{hash}.narinfo");
-        let raw_bytes = match https_get_bytes(
+        let raw_bytes = match shared.https_client.get_bytes(
             &narinfo_url,
             shared.ca_bundle.as_deref(),
             PROXY_CONNECT_TIMEOUT,
@@ -698,7 +700,7 @@ fn fetch_and_stage_nar(hash: &str, shared: &SharedState) -> NarinfoResponse {
         format!("{base}/{}", info.url.trim_start_matches('/'))
     };
 
-    let resp_stream = match https_get_stream(
+    let resp_stream = match shared.https_client.get_stream(
         &nar_url,
         shared.ca_bundle.as_deref(),
         PROXY_CONNECT_TIMEOUT,
@@ -1276,6 +1278,256 @@ mod tests {
         // Tampered NAR body -> 502
         let (st, _) = http_get_local(proxy.port(), &format!("/{token}/{bad_nar_hash}.narinfo"));
         assert_eq!(st, 502);
+    }
+
+    struct CountingMockHttpsCache {
+        port: u16,
+        ca_path: PathBuf,
+        _dir: tempfile::TempDir,
+        handshakes: Arc<std::sync::atomic::AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl CountingMockHttpsCache {
+        fn start(routes: HashMap<String, Vec<u8>>, keep_alive: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let mut params = CertificateParams::default();
+            params
+                .distinguished_name
+                .push(DnType::CommonName, "127.0.0.1");
+            params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+            let key = KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            let ca_path = dir.path().join("ca.pem");
+            fs::write(&ca_path, cert.pem()).unwrap();
+
+            let cert_der = CertificateDer::from(cert.der().to_vec());
+            let key_der = PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap();
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let server_cfg = Arc::new(
+                ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(vec![cert_der], key_der)
+                    .unwrap(),
+            );
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handshakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hs_bg = Arc::clone(&handshakes);
+            let stop_bg = Arc::clone(&stop);
+            let routes = Arc::new(routes);
+
+            let handle = thread::spawn(move || {
+                let mut workers = Vec::new();
+                for stream in listener.incoming().flatten() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    hs_bg.fetch_add(1, Ordering::AcqRel);
+                    let cfg = Arc::clone(&server_cfg);
+                    let r = Arc::clone(&routes);
+                    let s_bg = Arc::clone(&stop_bg);
+                    workers.push(thread::spawn(move || {
+                        let _ = stream.set_nodelay(true);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                        let Ok(conn) = rustls::ServerConnection::new(cfg) else {
+                            return;
+                        };
+                        let mut tls = rustls::StreamOwned::new(conn, stream);
+                        loop {
+                            if s_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let mut raw = Vec::new();
+                            let mut b = [0u8; 1];
+                            let mut got_headers = false;
+                            loop {
+                                if s_bg.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                match tls.read(&mut b) {
+                                    Ok(0) => break,
+                                    Ok(_) => {
+                                        raw.push(b[0]);
+                                        if raw.ends_with(b"\r\n\r\n") {
+                                            got_headers = true;
+                                            break;
+                                        }
+                                    }
+                                    Err(e)
+                                        if e.kind() == std::io::ErrorKind::WouldBlock
+                                            || e.kind() == std::io::ErrorKind::TimedOut =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if !got_headers {
+                                break;
+                            }
+                            let req = String::from_utf8_lossy(&raw);
+                            let path = req
+                                .lines()
+                                .next()
+                                .and_then(|l| l.split_whitespace().nth(1))
+                                .unwrap_or("/");
+                            let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+                            if let Some(body) = r.get(path) {
+                                let mut resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
+                                    body.len()
+                                )
+                                .into_bytes();
+                                resp.extend_from_slice(body);
+                                let _ = tls.write_all(&resp);
+                            } else {
+                                let resp = format!(
+                                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: {conn_hdr}\r\n\r\n"
+                                );
+                                let _ = tls.write_all(resp.as_bytes());
+                            }
+                            let _ = tls.flush();
+                            if !keep_alive {
+                                break;
+                            }
+                        }
+                    }));
+                }
+                for w in workers {
+                    let _ = w.join();
+                }
+            });
+
+            Self {
+                port,
+                ca_path,
+                _dir: dir,
+                handshakes,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn handshake_count(&self) -> usize {
+            self.handshakes.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for CountingMockHttpsCache {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    #[test]
+    fn multi_path_rewrite_substitution_reuses_pooled_tls_connections() {
+        const NUM_PATHS: usize = 24;
+        const WORKERS: usize = 4;
+
+        let upstream_key = SessionSigningKey::generate().unwrap();
+        let mut routes = HashMap::new();
+        let mut hashes = Vec::with_capacity(NUM_PATHS);
+
+        for i in 0..NUM_PATHS {
+            let hash = format!("{i:032x}");
+            let payload = format!("#!/nix/store/{hash}-tool-{i}\n");
+            let nar = NarBuilder::single_regular(true, payload.as_bytes());
+            let digest: [u8; 32] = Sha256::digest(&nar).into();
+            let nar_hash_str = format!("sha256:{}", encode_nixbase32(&digest));
+            let store_path = format!("/nix/store/{hash}-tool-{i}");
+            let fp = format!("1;{store_path};{nar_hash_str};{};", nar.len());
+            let sig = upstream_key.sign_fingerprint(&fp);
+            let narinfo = format!(
+                "StorePath: {store_path}\n\
+                 URL: nar/{hash}.nar\n\
+                 Compression: none\n\
+                 NarHash: {nar_hash_str}\n\
+                 NarSize: {}\n\
+                 Sig: {sig}\n",
+                nar.len()
+            );
+            routes.insert(format!("/{hash}.narinfo"), narinfo.into_bytes());
+            routes.insert(format!("/nar/{hash}.nar"), nar);
+            hashes.push(hash);
+        }
+
+        let run_workload = |keep_alive: bool| -> (usize, Duration) {
+            let cache = CountingMockHttpsCache::start(routes.clone(), keep_alive);
+            let stage = tempfile::tempdir().unwrap();
+            let proxy = RewriteProxy::start(RewriteProxyConfig {
+                target_prefix: *b"/tmp/nPool",
+                staging_dir: stage.path().to_path_buf(),
+                upstreams: vec![format!("https://127.0.0.1:{}", cache.port)],
+                trusted_public_keys: vec![upstream_key.trusted_public_key().to_string()],
+                ca_bundle: Some(cache.ca_path.clone()),
+                max_nar_bytes: DEFAULT_MAX_NAR_BYTES,
+            })
+            .unwrap();
+
+            let token = proxy
+                .substituter_url()
+                .rsplit('/')
+                .next()
+                .unwrap()
+                .to_string();
+            let proxy_port = proxy.port();
+            let start = Instant::now();
+
+            let chunk_size = NUM_PATHS / WORKERS;
+            let mut handles = Vec::with_capacity(WORKERS);
+            for w in 0..WORKERS {
+                let slice = hashes[w * chunk_size..(w + 1) * chunk_size].to_vec();
+                let tok = token.clone();
+                handles.push(thread::spawn(move || {
+                    for h in slice {
+                        let (st, _) = http_get_local(proxy_port, &format!("/{tok}/{h}.narinfo"));
+                        assert_eq!(st, 200);
+                        let (st, nar_body) =
+                            http_get_local(proxy_port, &format!("/{tok}/nar/{h}.nar"));
+                        assert_eq!(st, 200);
+                        assert!(nar_body.windows(10).any(|win| win == b"/tmp/nPool"));
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+
+            let elapsed = start.elapsed();
+            let hs = cache.handshake_count();
+            (hs, elapsed)
+        };
+
+        let (unpooled_hs, unpooled_elapsed) = run_workload(false);
+        let (pooled_hs, pooled_elapsed) = run_workload(true);
+
+        eprintln!(
+            "rewrite substitution ({NUM_PATHS} paths, {WORKERS} workers): \
+             unpooled={unpooled_hs} handshakes in {unpooled_elapsed:?}, \
+             pooled={pooled_hs} handshakes in {pooled_elapsed:?}"
+        );
+
+        assert_eq!(
+            unpooled_hs,
+            NUM_PATHS * 2,
+            "unpooled Connection: close baseline should perform 2N handshakes"
+        );
+        assert!(
+            pooled_hs <= WORKERS,
+            "pooled keep-alive should perform at most active worker concurrency ({WORKERS} <= {MAX_CONCURRENT_CONNS}) handshakes, got {pooled_hs}"
+        );
     }
 
     #[test]
