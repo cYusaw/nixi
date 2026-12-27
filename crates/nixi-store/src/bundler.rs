@@ -18,7 +18,7 @@ use nixi_platform::fs::{atomic_write_file, ensure_dir_with_mode};
 use nixi_platform::locks::{DEFAULT_LOCK_TIMEOUT, FileLock};
 use sha2::{Digest, Sha256};
 
-use crate::archive::{ExtractLimits, extract_tar_gz_hardened};
+use crate::archive::{ExtractLimits, StagingGuard, extract_tar_gz_hardened_filtered};
 use crate::narinfo::constant_time_eq;
 
 /// Fixed 8-byte magic header in the 32-byte bundle EOF trailer (`specs/08` §3).
@@ -568,6 +568,20 @@ pub fn materialize_bundle_to_cas(
     manifest: &BundleManifest,
     cas_dir: &Path,
 ) -> Result<CasMaterializeReport> {
+    materialize_bundle_to_cas_with_unsquashfs(
+        bundle_exe,
+        manifest,
+        cas_dir,
+        Path::new("unsquashfs"),
+    )
+}
+
+fn materialize_bundle_to_cas_with_unsquashfs(
+    bundle_exe: &Path,
+    manifest: &BundleManifest,
+    cas_dir: &Path,
+    unsquashfs_bin: &Path,
+) -> Result<CasMaterializeReport> {
     ensure_dir_with_mode(cas_dir, 0o755).map_err(|e| {
         NixiError::general(format!(
             "failed to create bundle CAS dir '{}': {e}",
@@ -590,7 +604,7 @@ pub fn materialize_bundle_to_cas(
         return Ok(report);
     }
 
-    // Extract bundle archive into a private 0700 sibling staging directory on the CAS filesystem.
+    // Extract only missing store paths into a private 0700 sibling staging directory on the CAS filesystem.
     let staging_root = cas_dir.join(format!(".staging-bundle-{}", std::process::id()));
     let _ = fs::remove_dir_all(&staging_root);
     ensure_dir_with_mode(&staging_root, 0o700).map_err(|e| {
@@ -599,12 +613,16 @@ pub fn materialize_bundle_to_cas(
             staging_root.display()
         ))
     })?;
+    let _staging_guard = StagingGuard::new(staging_root.clone());
 
-    let extract_res = extract_bundle_archive(bundle_exe, manifest, &staging_root);
-    if let Err(e) = extract_res {
-        let _ = fs::remove_dir_all(&staging_root);
-        return Err(e);
-    }
+    let missing_names: BTreeSet<String> = missing.iter().map(|e| e.name.clone()).collect();
+    extract_bundle_archive_with_unsquashfs(
+        bundle_exe,
+        manifest,
+        &staging_root,
+        &missing_names,
+        unsquashfs_bin,
+    )?;
 
     for entry in missing {
         let lock_path = cas_dir.join(format!(".{}.lock", entry.name));
@@ -617,7 +635,6 @@ pub fn materialize_bundle_to_cas(
 
         let staged_entry = staging_root.join(&entry.name);
         if fs::symlink_metadata(&staged_entry).is_err() {
-            let _ = fs::remove_dir_all(&staging_root);
             return Err(NixiError::security(format!(
                 "bundle archive missing manifest store path '{}'",
                 entry.name
@@ -626,7 +643,6 @@ pub fn materialize_bundle_to_cas(
 
         let actual_sha = hash_store_path_tree(&staged_entry)?;
         if !constant_time_eq(&actual_sha, &entry.sha256) {
-            let _ = fs::remove_dir_all(&staging_root);
             return Err(NixiError::security(format!(
                 "bundle store path '{}' failed SHA-256 verification",
                 entry.name
@@ -642,27 +658,67 @@ pub fn materialize_bundle_to_cas(
         report.extracted += 1;
     }
 
-    let _ = fs::remove_dir_all(&staging_root);
     Ok(report)
 }
 
-fn extract_bundle_archive(
+fn extract_bundle_archive_with_unsquashfs(
     bundle_exe: &Path,
     manifest: &BundleManifest,
     dest_dir: &Path,
+    missing_paths: &BTreeSet<String>,
+    unsquashfs_bin: &Path,
 ) -> Result<()> {
-    let mut f = File::open(bundle_exe)
-        .map_err(|e| NixiError::general(format!("failed to open bundle: {e}")))?;
-    f.seek(SeekFrom::Start(manifest.archive_offset))
-        .map_err(|e| NixiError::general(format!("bundle archive seek failed: {e}")))?;
-
     match manifest.archive_format {
         BundleArchiveFormat::TarGz => {
+            let mut f = File::open(bundle_exe)
+                .map_err(|e| NixiError::general(format!("failed to open bundle: {e}")))?;
+            f.seek(SeekFrom::Start(manifest.archive_offset))
+                .map_err(|e| NixiError::general(format!("bundle archive seek failed: {e}")))?;
             let limited = f.take(manifest.archive_len);
-            extract_tar_gz_hardened(limited, dest_dir, ExtractLimits::default()).map(|_| ())
+            extract_tar_gz_hardened_filtered(
+                limited,
+                dest_dir,
+                ExtractLimits::default(),
+                Some(missing_paths),
+            )
+            .map(|_| ())
         }
         BundleArchiveFormat::SquashFsZstd => {
-            // Write SquashFS slice to a temp file and invoke `unsquashfs` when falling back to CAS.
+            // Read the embedded SquashFS image directly at `archive_offset` via `-o` when
+            // supported by `unsquashfs`, avoiding a full `.bundle.sqfs` copy on disk.
+            let offset_arg = manifest.archive_offset.to_string();
+            let mut direct_cmd = Command::new(unsquashfs_bin);
+            direct_cmd
+                .args(["-f", "-no-progress", "-d"])
+                .arg(dest_dir)
+                .args(["-o", &offset_arg])
+                .arg(bundle_exe);
+            for name in missing_paths {
+                direct_cmd.arg(name);
+            }
+            let direct_out = direct_cmd.output().map_err(|e| {
+                NixiError::general(format!(
+                    "unsquashfs unavailable for SquashFS CAS extraction: {e}"
+                ))
+            })?;
+            if direct_out.status.success() {
+                return Ok(());
+            }
+
+            let direct_stderr = String::from_utf8_lossy(&direct_out.stderr);
+            if !unsquashfs_offset_unsupported(unsquashfs_bin, &direct_stderr) {
+                return Err(NixiError::general(format!(
+                    "unsquashfs failed: {}",
+                    direct_stderr.trim()
+                )));
+            }
+
+            // Legacy `unsquashfs` without `-o` support: stage the SquashFS slice while still
+            // passing only the missing store path names to avoid unpacking cached paths.
+            let mut f = File::open(bundle_exe)
+                .map_err(|e| NixiError::general(format!("failed to open bundle: {e}")))?;
+            f.seek(SeekFrom::Start(manifest.archive_offset))
+                .map_err(|e| NixiError::general(format!("bundle archive seek failed: {e}")))?;
             let img_path = dest_dir.join(".bundle.sqfs");
             let mut img = File::create(&img_path)
                 .map_err(|e| NixiError::general(format!("failed to stage sqfs image: {e}")))?;
@@ -671,26 +727,53 @@ fn extract_bundle_archive(
                 .map_err(|e| NixiError::general(format!("failed to copy sqfs image: {e}")))?;
             drop(img);
 
-            let out = Command::new("unsquashfs")
+            let mut fallback_cmd = Command::new(unsquashfs_bin);
+            fallback_cmd
                 .args(["-f", "-no-progress", "-d"])
                 .arg(dest_dir)
-                .arg(&img_path)
-                .output()
-                .map_err(|e| {
-                    NixiError::general(format!(
-                        "unsquashfs unavailable for SquashFS CAS extraction: {e}"
-                    ))
-                })?;
+                .arg(&img_path);
+            for name in missing_paths {
+                fallback_cmd.arg(name);
+            }
+            let fallback_out = fallback_cmd.output().map_err(|e| {
+                let _ = fs::remove_file(&img_path);
+                NixiError::general(format!(
+                    "unsquashfs unavailable for SquashFS CAS extraction: {e}"
+                ))
+            })?;
             let _ = fs::remove_file(&img_path);
-            if !out.status.success() {
+            if !fallback_out.status.success() {
                 return Err(NixiError::general(format!(
                     "unsquashfs failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
+                    String::from_utf8_lossy(&fallback_out.stderr).trim()
                 )));
             }
             Ok(())
         }
     }
+}
+
+fn unsquashfs_offset_unsupported(unsquashfs_bin: &Path, stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("invalid option")
+        || lower.contains("unrecognized option")
+        || lower.contains("unknown option")
+        || lower.contains("illegal option")
+    {
+        return true;
+    }
+    if let Ok(help) = Command::new(unsquashfs_bin).arg("-help").output() {
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&help.stdout),
+            String::from_utf8_lossy(&help.stderr)
+        );
+        return !combined.contains("-o ")
+            && !combined.contains("-o\t")
+            && !combined.contains("-o[")
+            && !combined.contains("-offset");
+    }
+    false
 }
 
 fn validate_store_basename(name: &str) -> Result<()> {
@@ -1017,5 +1100,324 @@ SHELL_NAME='bash'\n";
         );
         assert_eq!(refs.len(), 1);
         assert!(refs.contains("0123456789abcdfghijklmnpqrsvwxyz-good-1.0"));
+    }
+
+    #[test]
+    fn partial_miss_targz_stages_only_missing_paths_and_leaves_cached_untouched() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("stub");
+        fs::write(&stub, b"FAKE_STUB_BINARY").unwrap();
+
+        let store = dir.path().join("store");
+        let shared1 = "00000000000000000000000000000000-shared-libc";
+        let shared2 = "11111111111111111111111111111111-shared-bash";
+        let missing_app = "22222222222222222222222222222222-app-missing";
+
+        fs::create_dir_all(store.join(shared1).join("lib")).unwrap();
+        fs::create_dir_all(store.join(shared2).join("bin")).unwrap();
+        fs::create_dir_all(store.join(missing_app).join("bin")).unwrap();
+        fs::write(store.join(shared1).join("lib/libc.so"), b"libc-bytes").unwrap();
+        fs::write(store.join(shared2).join("bin/bash"), b"bash-bytes").unwrap();
+        fs::write(store.join(missing_app).join("bin/app"), b"app-bytes").unwrap();
+
+        // Build a TarGz archive explicitly so this test always exercises the TarGz path even if mksquashfs exists.
+        let enc = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut tar = tar::Builder::new(enc);
+        tar.follow_symlinks(false);
+        for name in [shared1, shared2, missing_app] {
+            tar.append_dir_all(name, store.join(name)).unwrap();
+        }
+        let gz_bytes = tar.into_inner().unwrap().finish().unwrap();
+
+        let stub_bytes = fs::read(&stub).unwrap();
+        let archive_offset = stub_bytes.len() as u64;
+        let archive_len = gz_bytes.len() as u64;
+        let entries: Vec<BundleStoreEntry> = [shared1, shared2, missing_app]
+            .into_iter()
+            .map(|name| BundleStoreEntry {
+                name: name.to_string(),
+                sha256: hash_store_path_tree(&store.join(name)).unwrap(),
+            })
+            .collect();
+        let manifest = BundleManifest {
+            format_version: 1,
+            archive_format: BundleArchiveFormat::TarGz,
+            archive_offset,
+            archive_len,
+            mode: BundleMode::App {
+                entrypoint: format!("{missing_app}/bin/app"),
+            },
+            store_paths: entries,
+        };
+        let manifest_json = render_manifest_json(&manifest);
+        let manifest_offset = archive_offset + archive_len;
+        let manifest_len = manifest_json.len() as u64;
+        let mut trailer = [0u8; BUNDLE_TRAILER_LEN];
+        trailer[0..8].copy_from_slice(BUNDLE_TRAILER_MAGIC);
+        trailer[8..16].copy_from_slice(&manifest_offset.to_le_bytes());
+        trailer[16..24].copy_from_slice(&manifest_len.to_le_bytes());
+        trailer[24..32].copy_from_slice(&archive_offset.to_le_bytes());
+
+        let bundle_path = dir.path().join("targz-bundle");
+        let mut combined = Vec::new();
+        combined.extend_from_slice(&stub_bytes);
+        combined.extend_from_slice(&gz_bytes);
+        combined.extend_from_slice(manifest_json.as_bytes());
+        combined.extend_from_slice(&trailer);
+        fs::write(&bundle_path, &combined).unwrap();
+
+        // 1. Direct staging check: only `missing_app` is written to staging_dir.
+        let staging_check = dir.path().join("staging-check");
+        fs::create_dir_all(&staging_check).unwrap();
+        let missing_set = BTreeSet::from([missing_app.to_string()]);
+        extract_bundle_archive_with_unsquashfs(
+            &bundle_path,
+            &manifest,
+            &staging_check,
+            &missing_set,
+            Path::new("unsquashfs"),
+        )
+        .unwrap();
+        let staged_top: Vec<String> = fs::read_dir(&staging_check)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(staged_top, vec![missing_app.to_string()]);
+
+        // 2. Full CAS materialization with `shared1` and `shared2` pre-cached leaves their inodes untouched.
+        let cas = dir.path().join("cas");
+        fs::create_dir_all(cas.join(shared1).join("lib")).unwrap();
+        fs::create_dir_all(cas.join(shared2).join("bin")).unwrap();
+        let cached_libc = cas.join(shared1).join("lib/libc.so");
+        let cached_bash = cas.join(shared2).join("bin/bash");
+        fs::write(&cached_libc, b"libc-bytes").unwrap();
+        fs::write(&cached_bash, b"bash-bytes").unwrap();
+        let libc_ino_before = fs::metadata(&cached_libc).unwrap().ino();
+        let bash_ino_before = fs::metadata(&cached_bash).unwrap().ino();
+
+        let report = materialize_bundle_to_cas(&bundle_path, &manifest, &cas).unwrap();
+        assert_eq!(report.cache_hits, 2);
+        assert_eq!(report.extracted, 1);
+        assert_eq!(fs::metadata(&cached_libc).unwrap().ino(), libc_ino_before);
+        assert_eq!(fs::metadata(&cached_bash).unwrap().ino(), bash_ino_before);
+        assert_eq!(
+            fs::read(cas.join(missing_app).join("bin/app")).unwrap(),
+            b"app-bytes"
+        );
+    }
+
+    fn write_synthetic_squashfs_bundle(
+        dir: &Path,
+        store: &Path,
+        names: &[&str],
+        sqfs_payload: &[u8],
+    ) -> (PathBuf, BundleManifest) {
+        let stub_bytes = b"SYNTHETIC_STUB_HEADER_BYTES";
+        let archive_offset = stub_bytes.len() as u64;
+        let archive_len = sqfs_payload.len() as u64;
+        let entries: Vec<BundleStoreEntry> = names
+            .iter()
+            .map(|name| BundleStoreEntry {
+                name: (*name).to_string(),
+                sha256: hash_store_path_tree(&store.join(name)).unwrap(),
+            })
+            .collect();
+        let manifest = BundleManifest {
+            format_version: 1,
+            archive_format: BundleArchiveFormat::SquashFsZstd,
+            archive_offset,
+            archive_len,
+            mode: BundleMode::App {
+                entrypoint: format!("{}/bin/app", names[names.len() - 1]),
+            },
+            store_paths: entries,
+        };
+        let manifest_json = render_manifest_json(&manifest);
+        let manifest_offset = archive_offset + archive_len;
+        let manifest_len = manifest_json.len() as u64;
+        let mut trailer = [0u8; BUNDLE_TRAILER_LEN];
+        trailer[0..8].copy_from_slice(BUNDLE_TRAILER_MAGIC);
+        trailer[8..16].copy_from_slice(&manifest_offset.to_le_bytes());
+        trailer[16..24].copy_from_slice(&manifest_len.to_le_bytes());
+        trailer[24..32].copy_from_slice(&archive_offset.to_le_bytes());
+
+        let bundle_path = dir.join("sqfs-bundle");
+        let mut combined = Vec::new();
+        combined.extend_from_slice(stub_bytes);
+        combined.extend_from_slice(sqfs_payload);
+        combined.extend_from_slice(manifest_json.as_bytes());
+        combined.extend_from_slice(&trailer);
+        fs::write(&bundle_path, &combined).unwrap();
+        (bundle_path, manifest)
+    }
+
+    #[test]
+    fn partial_miss_squashfs_uses_offset_read_and_filters_missing_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let shared = "00000000000000000000000000000000-shared-lib";
+        let missing = "11111111111111111111111111111111-app-missing";
+
+        fs::create_dir_all(store.join(shared).join("lib")).unwrap();
+        fs::create_dir_all(store.join(missing).join("bin")).unwrap();
+        fs::write(store.join(shared).join("lib/libfoo.so"), b"shared-elf").unwrap();
+        fs::write(store.join(missing).join("bin/app"), b"sqfs-app-body").unwrap();
+
+        let (bundle_path, manifest) = write_synthetic_squashfs_bundle(
+            dir.path(),
+            &store,
+            &[shared, missing],
+            b"FAKE_SQFS_DATA",
+        );
+
+        // Pre-populate CAS with `shared` so only `missing` needs extraction.
+        let cas = dir.path().join("cas");
+        fs::create_dir_all(cas.join(shared).join("lib")).unwrap();
+        fs::write(cas.join(shared).join("lib/libfoo.so"), b"shared-elf").unwrap();
+
+        let log_file = dir.path().join("unsquashfs.log");
+        let fake_unsquashfs = dir.path().join("fake-unsquashfs");
+        let script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             printf 'ARGS:%s\\n' \"$*\" >> '{}'\n\
+             dest=''\n\
+             offset=''\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 -f|-no-progress) shift ;;\n\
+                 -d) dest=\"$2\"; shift 2 ;;\n\
+                 -o) offset=\"$2\"; shift 2 ;;\n\
+                 *) break ;;\n\
+               esac\n\
+             done\n\
+             archive=\"$1\"; shift\n\
+             if [ -e \"$dest/.bundle.sqfs\" ]; then\n\
+               printf 'STAGED_SQFS=yes\\n' >> '{}'\n\
+             else\n\
+               printf 'STAGED_SQFS=no\\n' >> '{}'\n\
+             fi\n\
+             printf 'OFFSET=%s\\nARCHIVE=%s\\nTARGETS=%s\\n' \"$offset\" \"$archive\" \"$*\" >> '{}'\n\
+             for target in \"$@\"; do\n\
+               cp -R '{}'\"/$target\" \"$dest/$target\"\n\
+             done\n",
+            log_file.display(),
+            log_file.display(),
+            log_file.display(),
+            log_file.display(),
+            store.display(),
+        );
+        fs::write(&fake_unsquashfs, script).unwrap();
+        fs::set_permissions(&fake_unsquashfs, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let report = materialize_bundle_to_cas_with_unsquashfs(
+            &bundle_path,
+            &manifest,
+            &cas,
+            &fake_unsquashfs,
+        )
+        .unwrap();
+        assert_eq!(report.cache_hits, 1);
+        assert_eq!(report.extracted, 1);
+        assert_eq!(
+            fs::read(cas.join(missing).join("bin/app")).unwrap(),
+            b"sqfs-app-body"
+        );
+
+        let log = fs::read_to_string(&log_file).unwrap();
+        assert!(log.contains("STAGED_SQFS=no"), "unexpected log:\n{log}");
+        assert!(
+            log.contains(&format!("OFFSET={}", manifest.archive_offset)),
+            "unexpected log:\n{log}"
+        );
+        assert!(
+            log.contains(&format!("ARCHIVE={}", bundle_path.display())),
+            "unexpected log:\n{log}"
+        );
+        assert!(
+            log.contains(&format!("TARGETS={missing}")),
+            "unexpected log:\n{log}"
+        );
+        assert!(
+            !log.contains(shared),
+            "cached path must not be passed to unsquashfs:\n{log}"
+        );
+    }
+
+    #[test]
+    fn partial_miss_squashfs_falls_back_to_slice_when_offset_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let shared = "00000000000000000000000000000000-shared-lib";
+        let missing = "11111111111111111111111111111111-app-missing";
+
+        fs::create_dir_all(store.join(shared).join("lib")).unwrap();
+        fs::create_dir_all(store.join(missing).join("bin")).unwrap();
+        fs::write(store.join(shared).join("lib/libfoo.so"), b"shared-elf").unwrap();
+        fs::write(store.join(missing).join("bin/app"), b"legacy-sqfs-app").unwrap();
+
+        let sqfs_payload = b"LEGACY_SQFS_SLICE_BYTES";
+        let (bundle_path, manifest) =
+            write_synthetic_squashfs_bundle(dir.path(), &store, &[shared, missing], sqfs_payload);
+
+        let cas = dir.path().join("cas");
+        fs::create_dir_all(cas.join(shared).join("lib")).unwrap();
+        fs::write(cas.join(shared).join("lib/libfoo.so"), b"shared-elf").unwrap();
+
+        let log_file = dir.path().join("legacy-unsquashfs.log");
+        let fake_legacy = dir.path().join("legacy-unsquashfs");
+        let script = format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             if [ \"${{1:-}}\" = '-help' ]; then\n\
+               echo 'SYNTAX: unsquashfs [options] filesystem [directories or files to extract]'\n\
+               exit 0\n\
+             fi\n\
+             dest=''\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 -f|-no-progress) shift ;;\n\
+                 -d) dest=\"$2\"; shift 2 ;;\n\
+                 -o) echo 'unsquashfs: invalid option: -o' >&2; exit 1 ;;\n\
+                 *) break ;;\n\
+               esac\n\
+             done\n\
+             archive=\"$1\"; shift\n\
+             printf 'FALLBACK_ARCHIVE=%s\\nFALLBACK_SLICE=%s\\nFALLBACK_TARGETS=%s\\n' \"$archive\" \"$(cat \"$archive\")\" \"$*\" >> '{}'\n\
+             for target in \"$@\"; do\n\
+               cp -R '{}'\"/$target\" \"$dest/$target\"\n\
+             done\n",
+            log_file.display(),
+            store.display(),
+        );
+        fs::write(&fake_legacy, script).unwrap();
+        fs::set_permissions(&fake_legacy, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let report =
+            materialize_bundle_to_cas_with_unsquashfs(&bundle_path, &manifest, &cas, &fake_legacy)
+                .unwrap();
+        assert_eq!(report.cache_hits, 1);
+        assert_eq!(report.extracted, 1);
+        assert_eq!(
+            fs::read(cas.join(missing).join("bin/app")).unwrap(),
+            b"legacy-sqfs-app"
+        );
+
+        let log = fs::read_to_string(&log_file).unwrap();
+        assert!(log.contains(".bundle.sqfs"), "unexpected log:\n{log}");
+        assert!(
+            log.contains("FALLBACK_SLICE=LEGACY_SQFS_SLICE_BYTES"),
+            "unexpected log:\n{log}"
+        );
+        assert!(
+            log.contains(&format!("FALLBACK_TARGETS={missing}")),
+            "unexpected log:\n{log}"
+        );
+        assert!(
+            !log.contains(shared),
+            "cached path must not be passed to legacy unsquashfs:\n{log}"
+        );
     }
 }
