@@ -1,13 +1,18 @@
 use std::fs;
 use std::hint::black_box;
+use std::io;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use nixi_core::nixbase32::{base64_decode, base64_encode, decode_nixbase32, encode_nixbase32};
+use nixi_store::archive::{ExtractLimits, extract_tar_gz_hardened};
 use nixi_store::bundler::{
     BundleMode, build_single_file_bundle, materialize_bundle_to_cas, read_bundle_manifest,
     sanitize_dev_env_script, scan_store_references,
 };
 use nixi_store::nar::{NarBuilder, NarTestEntry, rewrite_nar_stream};
+use tar::{Builder, Header};
 
 fn bench_nar_rewrite(c: &mut Criterion) {
     let mut file_body = vec![b'A'; 20 * 1024];
@@ -170,11 +175,65 @@ fn bench_partial_miss_cas_materialization(c: &mut Criterion) {
     group.finish();
 }
 
+fn build_multi_file_tar_gz(file_count: usize, file_size: usize) -> io::Result<Vec<u8>> {
+    let enc = GzEncoder::new(Vec::new(), Compression::fast());
+    let mut builder = Builder::new(enc);
+    let payload = vec![b'x'; file_size];
+    for i in 0..file_count {
+        let mut header = Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(
+            &mut header,
+            format!("dir_{}/file_{i:04}.dat", i % 5),
+            payload.as_slice(),
+        )?;
+    }
+    let enc = builder.into_inner()?;
+    enc.finish()
+}
+
+fn bench_archive_extraction(c: &mut Criterion) {
+    const FILE_COUNT: usize = 100;
+    const FILE_SIZE: usize = 1024;
+    let archive = match build_multi_file_tar_gz(FILE_COUNT, FILE_SIZE) {
+        Ok(bytes) => bytes,
+        Err(e) => panic!("failed to build benchmark archive: {e}"),
+    };
+
+    let mut group = c.benchmark_group("archive");
+    group.sample_size(20);
+    group.throughput(Throughput::Elements(FILE_COUNT as u64));
+    group.bench_function("extract_tar_gz_hardened_100_files", |b| {
+        b.iter_batched(
+            || match tempfile::tempdir() {
+                Ok(dir) => dir,
+                Err(e) => panic!("failed to create benchmark tempdir: {e}"),
+            },
+            |tmp| {
+                let count = match extract_tar_gz_hardened(
+                    black_box(archive.as_slice()),
+                    tmp.path(),
+                    ExtractLimits::default(),
+                ) {
+                    Ok(n) => n,
+                    Err(e) => panic!("extract_tar_gz_hardened failed: {e}"),
+                };
+                black_box(count);
+            },
+            BatchSize::PerIteration,
+        );
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_nar_rewrite,
     bench_bundler_hot_paths,
     bench_encodings,
-    bench_partial_miss_cas_materialization
+    bench_partial_miss_cas_materialization,
+    bench_archive_extraction
 );
 criterion_main!(benches);

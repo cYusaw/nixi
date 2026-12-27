@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,7 +14,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use nixi_core::error::{NixiError, Result};
 use nixi_core::nixbase32::{hex_decode, hex_encode};
-use nixi_platform::fs::{atomic_write_file, ensure_dir_with_mode};
+use nixi_platform::fs::{atomic_write_with, ensure_dir_with_mode};
 use nixi_platform::locks::{DEFAULT_LOCK_TIMEOUT, FileLock};
 use sha2::{Digest, Sha256};
 
@@ -365,57 +365,85 @@ pub fn build_single_file_bundle(
         });
     }
 
-    let stub_bytes = fs::read(launcher_stub).map_err(|e| {
+    let mut stub_file = File::open(launcher_stub).map_err(|e| {
         NixiError::general(format!(
             "failed to read bundle launcher stub '{}': {e}",
             launcher_stub.display()
         ))
     })?;
-    let archive_offset = stub_bytes.len() as u64;
 
-    // Prefer SquashFS-zstd when `mksquashfs` is available; fall back to pure-Rust tar+gzip.
-    let (archive_format, archive_bytes) = build_bundle_archive(store_root, store_path_names)?;
-    let archive_len = archive_bytes.len() as u64;
+    atomic_write_with(output_path, 0o755, false, |file| {
+        let archive_offset = io::copy(&mut stub_file, file)?;
 
-    let manifest = BundleManifest {
-        format_version: 1,
-        archive_format,
-        archive_offset,
-        archive_len,
-        mode,
-        store_paths: entries,
-    };
-    let manifest_json = render_manifest_json(&manifest);
-    let manifest_offset = archive_offset + archive_len;
-    let manifest_len = manifest_json.len() as u64;
+        // Prefer SquashFS-zstd when `mksquashfs` is available; fall back to pure-Rust tar+gzip.
+        let (archive_format, archive_len) =
+            build_bundle_archive(store_root, store_path_names, file).map_err(io::Error::other)?;
 
-    let mut trailer = [0u8; BUNDLE_TRAILER_LEN];
-    trailer[0..8].copy_from_slice(BUNDLE_TRAILER_MAGIC);
-    trailer[8..16].copy_from_slice(&manifest_offset.to_le_bytes());
-    trailer[16..24].copy_from_slice(&manifest_len.to_le_bytes());
-    trailer[24..32].copy_from_slice(&archive_offset.to_le_bytes());
+        let manifest = BundleManifest {
+            format_version: 1,
+            archive_format,
+            archive_offset,
+            archive_len,
+            mode,
+            store_paths: entries,
+        };
+        let manifest_json = render_manifest_json(&manifest);
+        let manifest_offset = archive_offset + archive_len;
+        let manifest_len = manifest_json.len() as u64;
 
-    let mut combined =
-        Vec::with_capacity(stub_bytes.len() + archive_bytes.len() + manifest_json.len() + 32);
-    combined.extend_from_slice(&stub_bytes);
-    combined.extend_from_slice(&archive_bytes);
-    combined.extend_from_slice(manifest_json.as_bytes());
-    combined.extend_from_slice(&trailer);
+        let mut trailer = [0u8; BUNDLE_TRAILER_LEN];
+        trailer[0..8].copy_from_slice(BUNDLE_TRAILER_MAGIC);
+        trailer[8..16].copy_from_slice(&manifest_offset.to_le_bytes());
+        trailer[16..24].copy_from_slice(&manifest_len.to_le_bytes());
+        trailer[24..32].copy_from_slice(&archive_offset.to_le_bytes());
 
-    atomic_write_file(output_path, &combined, 0o755, false).map_err(|e| {
+        file.write_all(manifest_json.as_bytes())?;
+        file.write_all(&trailer)?;
+        Ok(manifest)
+    })
+    .map_err(|e| {
         NixiError::general(format!(
             "failed to write single-file bundle '{}': {e}",
             output_path.display()
         ))
-    })?;
-
-    Ok(manifest)
+    })
 }
 
-fn build_bundle_archive(
+struct CountingWriter<W> {
+    inner: W,
+    bytes_written: u64,
+}
+
+impl<W> CountingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            bytes_written: 0,
+        }
+    }
+
+    fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes_written += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn build_bundle_archive<W: Write>(
     store_root: &Path,
     store_path_names: &[String],
-) -> Result<(BundleArchiveFormat, Vec<u8>)> {
+    out: &mut W,
+) -> Result<(BundleArchiveFormat, u64)> {
     // Check if `mksquashfs` is available on PATH to emit canonical SquashFS-zstd (`specs/08` §3).
     if let Ok(status) = Command::new("mksquashfs").arg("-version").output()
         && status.status.success()
@@ -431,18 +459,26 @@ fn build_bundle_archive(
         }
         cmd.arg(&tmp_out)
             .args(["-comp", "zstd", "-noappend", "-quiet", "-keep-as-directory"]);
-        if let Ok(out) = cmd.output()
-            && out.status.success()
-            && let Ok(bytes) = fs::read(&tmp_out)
+        if let Ok(cmd_out) = cmd.output()
+            && cmd_out.status.success()
+            && let Ok(mut sqfs_file) = File::open(&tmp_out)
         {
+            // Once streaming into `out` starts, do not fall back to tar-gzip on failure because
+            // partial SquashFS bytes may already have been written to `out`.
+            let copy_res = io::copy(&mut sqfs_file, out);
+            drop(sqfs_file);
             let _ = fs::remove_file(&tmp_out);
-            return Ok((BundleArchiveFormat::SquashFsZstd, bytes));
+            let archive_len = copy_res.map_err(|e| {
+                NixiError::general(format!("failed to stream SquashFS bundle archive: {e}"))
+            })?;
+            return Ok((BundleArchiveFormat::SquashFsZstd, archive_len));
         }
         let _ = fs::remove_file(&tmp_out);
     }
 
     // Universal pure-Rust tar+gzip fallback (zero external binary requirement).
-    let enc = GzEncoder::new(Vec::new(), Compression::fast());
+    let counting = CountingWriter::new(BufWriter::with_capacity(64 * 1024, out));
+    let enc = GzEncoder::new(counting, Compression::fast());
     let mut tar = tar::Builder::new(enc);
     tar.follow_symlinks(false);
     for name in store_path_names {
@@ -462,10 +498,13 @@ fn build_bundle_archive(
     let enc = tar
         .into_inner()
         .map_err(|e| NixiError::general(format!("tar finalize failed: {e}")))?;
-    let gz_bytes = enc
+    let mut counting = enc
         .finish()
         .map_err(|e| NixiError::general(format!("gzip finalize failed: {e}")))?;
-    Ok((BundleArchiveFormat::TarGz, gz_bytes))
+    counting
+        .flush()
+        .map_err(|e| NixiError::general(format!("gzip flush failed: {e}")))?;
+    Ok((BundleArchiveFormat::TarGz, counting.bytes_written()))
 }
 
 /// Fast O(1) check for a `NIXIBND1` 32-byte EOF trailer on `exe_path`.
@@ -1419,5 +1458,147 @@ SHELL_NAME='bash'\n";
             !log.contains(shared),
             "cached path must not be passed to legacy unsquashfs:\n{log}"
         );
+    }
+
+    #[test]
+    fn streamed_bundle_records_exact_offsets_and_executable_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("stub");
+        let stub_bytes = vec![0x7fu8; 131_072 + 137];
+        fs::write(&stub, &stub_bytes).unwrap();
+
+        let store = dir.path().join("store");
+        let pkg = store.join("00000000000000000000000000000000-stream-app");
+        fs::create_dir_all(pkg.join("bin")).unwrap();
+        let payload = vec![0xABu8; 256 * 1024];
+        fs::write(pkg.join("bin/payload.bin"), &payload).unwrap();
+
+        let bundle_path = dir.path().join("streamed-bundle");
+        let returned = build_single_file_bundle(
+            &stub,
+            &store,
+            &["00000000000000000000000000000000-stream-app".to_string()],
+            BundleMode::App {
+                entrypoint: "00000000000000000000000000000000-stream-app/bin/payload.bin"
+                    .to_string(),
+            },
+            &bundle_path,
+        )
+        .unwrap();
+
+        let meta = fs::metadata(&bundle_path).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+
+        let (trailer, parsed) = read_bundle_manifest(&bundle_path).unwrap().unwrap();
+        assert_eq!(parsed, returned);
+        assert_eq!(trailer.archive_offset, stub_bytes.len() as u64);
+        assert_eq!(parsed.archive_offset, stub_bytes.len() as u64);
+        assert!(parsed.archive_len > 0);
+        assert_eq!(
+            trailer.manifest_offset,
+            parsed.archive_offset + parsed.archive_len
+        );
+        assert_eq!(
+            trailer.manifest_offset + trailer.manifest_len + BUNDLE_TRAILER_LEN as u64,
+            meta.len()
+        );
+
+        let mut f = File::open(&bundle_path).unwrap();
+        let mut prefix = vec![0u8; stub_bytes.len()];
+        f.read_exact(&mut prefix).unwrap();
+        assert_eq!(prefix, stub_bytes);
+
+        let cas = dir.path().join("cas");
+        let report = materialize_bundle_to_cas(&bundle_path, &parsed, &cas).unwrap();
+        assert_eq!(report.extracted, 1);
+        assert_eq!(
+            fs::read(cas.join("00000000000000000000000000000000-stream-app/bin/payload.bin"))
+                .unwrap(),
+            payload
+        );
+    }
+
+    struct FailingWriter {
+        remaining: usize,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "injected write error",
+                ));
+            }
+            let n = buf.len().min(self.remaining);
+            self.remaining -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "injected flush error",
+            ))
+        }
+    }
+
+    #[test]
+    fn streaming_write_failure_returns_error_and_cleans_up_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("stub");
+        fs::write(&stub, b"STUB").unwrap();
+
+        let store = dir.path().join("store");
+        let pkg = store.join("00000000000000000000000000000000-fail-app");
+        fs::create_dir_all(&pkg).unwrap();
+        fs::write(pkg.join("data.bin"), vec![0x5Au8; 128 * 1024]).unwrap();
+
+        // Direct archive streaming failure must error cleanly and leave no `.nixi-sqfs-*` file.
+        let mut failing = FailingWriter { remaining: 64 };
+        let err = build_bundle_archive(
+            &store,
+            &["00000000000000000000000000000000-fail-app".to_string()],
+            &mut failing,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("injected")
+                || err.to_string().contains("failed")
+                || err.to_string().contains("BrokenPipe")
+        );
+        let sqfs_leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".nixi-sqfs-"))
+            .collect();
+        assert!(sqfs_leftovers.is_empty());
+
+        // Bundle write failure (e.g. target path is an existing directory so atomic rename fails)
+        // must remove the sibling `.nixi-tmp.*` file.
+        let out_parent = dir.path().join("out");
+        let target_is_dir = out_parent.join("bundle");
+        fs::create_dir_all(&target_is_dir).unwrap();
+        let err = build_single_file_bundle(
+            &stub,
+            &store,
+            &["00000000000000000000000000000000-fail-app".to_string()],
+            BundleMode::App {
+                entrypoint: "00000000000000000000000000000000-fail-app/data.bin".to_string(),
+            },
+            &target_is_dir,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("failed to write single-file bundle")
+        );
+
+        let tmp_leftovers: Vec<_> = fs::read_dir(&out_parent)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".nixi-tmp."))
+            .collect();
+        assert!(tmp_leftovers.is_empty());
     }
 }
