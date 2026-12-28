@@ -640,6 +640,77 @@ fn init_rejects_relative_xdg_bin_home_and_supports_force_replace() {
 }
 
 #[test]
+fn init_validates_xdg_bin_home_and_quotes_shell_rc_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let nixi_home = dir.path().join("nixi-home");
+    fs::create_dir_all(home.join(".config/fish")).unwrap();
+
+    // Invalid control chars and colons fail fast with USAGE (exit 2).
+    for bad in [
+        format!("{}/bin:evil", dir.path().display()),
+        format!("{}/bin\nevil", dir.path().display()),
+        format!("{}/bin\revil", dir.path().display()),
+    ] {
+        let out = Command::new(NIXI_BIN)
+            .arg("init")
+            .env("HOME", &home)
+            .env("NIXI_HOME", &nixi_home)
+            .env("XDG_BIN_HOME", &bad)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(exit_code::USAGE as i32),
+            "expected USAGE for XDG_BIN_HOME={bad:?}"
+        );
+    }
+
+    // Shell metacharacters are allowed in Unix paths and must remain inert when sourced.
+    let inert_shim_dir = dir.path().join("bin'_$(printf NIXI_RC_MARKER)");
+    let init = Command::new(NIXI_BIN)
+        .arg("init")
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("XDG_BIN_HOME", &inert_shim_dir)
+        .env("SHELL", "/bin/bash")
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "nixi init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let sourced = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "PATH=\"/usr/bin:/bin\"; . \"$1\"; printf \"%s\" \"$PATH\"",
+            "_",
+        ])
+        .arg(home.join(".profile"))
+        .output()
+        .unwrap();
+    assert!(
+        sourced.status.success(),
+        "sourcing .profile failed: {}",
+        String::from_utf8_lossy(&sourced.stderr)
+    );
+    let sourced_path = String::from_utf8(sourced.stdout).unwrap();
+    assert_eq!(
+        sourced_path,
+        format!("{}:/usr/bin:/bin", inert_shim_dir.display())
+    );
+
+    let fish_conf = fs::read_to_string(home.join(".config/fish/conf.d/nixi.fish")).unwrap();
+    assert!(
+        fish_conf.contains("bin\\'_$(printf NIXI_RC_MARKER)"),
+        "expected escaped single quote in nixi.fish: {fish_conf}"
+    );
+}
+
+#[test]
 fn doctor_json_and_tmp_noexec_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
     let nixi_home = dir.path().join("nixi-home");
