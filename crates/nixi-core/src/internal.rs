@@ -8,7 +8,7 @@ pub const INTERNAL_EXEC_DIRECT_ARG: &str = "--__nixi-internal-exec-direct";
 pub const INTERNAL_ABI_CHECK_ARG: &str = "--__nixi-internal-abi-check";
 /// Internal post-swap payload bootstrap trigger (`nixi update`).
 pub const INTERNAL_BOOTSTRAP_ARG: &str = "--__nixi-internal-bootstrap";
-/// Internal guest `nixi-agent` server (`--__nixi-internal-agent <bind-addr> <token-hex>`).
+/// Internal guest `nixi-agent` server (`--__nixi-internal-agent <bind-addr> [--token-file <path>]`).
 pub const INTERNAL_AGENT_ARG: &str = "--__nixi-internal-agent";
 /// Internal single-file bundle assembler (`--__nixi-internal-bundle-build ...`).
 pub const INTERNAL_BUNDLE_BUILD_ARG: &str = "--__nixi-internal-bundle-build";
