@@ -23,7 +23,8 @@ use nixi_core::error::{NixiError, Result};
 use nixi_core::nixbase32::hex_encode;
 use nixi_platform::fs::is_pid_alive;
 use nixi_platform::network::{
-    HttpsClient, HttpsGetError, PROXY_CONNECT_TIMEOUT, PROXY_IDLE_TIMEOUT,
+    HttpsClient, HttpsGetError, PROXY_CONNECT_TIMEOUT, PROXY_IDLE_TIMEOUT, RedirectPolicy,
+    parse_https_origin_and_path,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use ruzstd::decoding::StreamingDecoder;
@@ -614,12 +615,13 @@ fn fetch_and_verify_upstream_narinfo(
             continue;
         }
         let narinfo_url = format!("{base}/{hash}.narinfo");
-        let raw_bytes = match shared.https_client.get_bytes(
+        let raw_bytes = match shared.https_client.get_bytes_with_redirect_policy(
             &narinfo_url,
             shared.ca_bundle.as_deref(),
             PROXY_CONNECT_TIMEOUT,
             PROXY_IDLE_TIMEOUT,
             MAX_NARINFO_BYTES,
+            RedirectPolicy::SameOriginOnly,
         ) {
             Ok(bytes) => bytes,
             Err(HttpsGetError::HttpStatus(404)) => continue,
@@ -649,6 +651,17 @@ fn fetch_and_verify_upstream_narinfo(
                 false,
             ));
         };
+
+        // Bind StorePath to the requested <hash> BEFORE signature verification or NAR fetching so
+        // a validly signed .narinfo for a different store path cannot be re-signed under `hash`.
+        if !is_matching_store_path(&info.store_path, hash) {
+            return Err(NarinfoResponse::error(
+                502,
+                "Bad Gateway",
+                b"upstream narinfo StorePath hash mismatch\n",
+                false,
+            ));
+        }
 
         // 1. Verify upstream Ed25519 signature BEFORE fetching/rewriting NAR or returning 200.
         if info.verify_signature(&shared.trusted_public_keys).is_err() {
@@ -693,18 +706,23 @@ fn fetch_and_stage_nar(hash: &str, shared: &SharedState) -> NarinfoResponse {
         Err(err_resp) => return err_resp,
     };
 
-    // 2. Fetch, decompress, rewrite, and hash upstream NAR into a staged temp file.
-    let nar_url = if info.url.starts_with("https://") {
-        info.url.clone()
-    } else {
-        format!("{base}/{}", info.url.trim_start_matches('/'))
+    // 2. Validate unsigned URL against upstream origin, then fetch, decompress, rewrite, and hash
+    //    upstream NAR into a staged temp file.
+    let Ok(nar_url) = resolve_nar_url(&base, &info.url) else {
+        return NarinfoResponse::error(
+            502,
+            "Bad Gateway",
+            b"upstream narinfo URL rejected\n",
+            false,
+        );
     };
 
-    let resp_stream = match shared.https_client.get_stream(
+    let resp_stream = match shared.https_client.get_stream_with_redirect_policy(
         &nar_url,
         shared.ca_bundle.as_deref(),
         PROXY_CONNECT_TIMEOUT,
         PROXY_IDLE_TIMEOUT,
+        RedirectPolicy::SameOriginOnly,
     ) {
         Ok(s) => s,
         Err(HttpsGetError::Timeout(_)) => {
@@ -910,6 +928,76 @@ fn write_simple_response(
 
 fn is_valid_store_hash(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'z'))
+}
+
+fn is_matching_store_path(store_path: &str, expected_hash: &str) -> bool {
+    let prefix = format!("/nix/store/{expected_hash}-");
+    let Some(name) = store_path.strip_prefix(&prefix) else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.contains('/')
+        && !store_path
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+}
+
+fn has_disallowed_path_segment(path: &str) -> bool {
+    let path_only = path.split('?').next().unwrap_or(path);
+    if path_only.to_ascii_lowercase().contains("%5c") {
+        return true;
+    }
+    for seg in path_only.split('/') {
+        if seg == ".." {
+            return true;
+        }
+        let lower = seg.to_ascii_lowercase();
+        if matches!(lower.as_str(), "%2e%2e" | ".%2e" | "%2e.") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates an unsigned `.narinfo` `URL` field and resolves it against `base`, allowing only
+/// safe relative paths (including single leading-slash paths) or absolute `https://` URLs whose
+/// origin (scheme, host, port) matches `base` exactly.
+fn resolve_nar_url(base: &str, raw_url: &str) -> std::result::Result<String, &'static str> {
+    if raw_url.is_empty()
+        || raw_url.chars().any(|c| c.is_whitespace() || c.is_control())
+        || raw_url.contains('\\')
+        || raw_url.contains('#')
+    {
+        return Err("invalid characters in narinfo URL");
+    }
+    if raw_url.starts_with("//") {
+        return Err("protocol-relative narinfo URL is not allowed");
+    }
+
+    let (base_origin, _) =
+        parse_https_origin_and_path(base).map_err(|_| "invalid upstream base URL")?;
+
+    let before_delim = raw_url.split(['/', '?']).next().unwrap_or(raw_url);
+    if before_delim.contains(':') {
+        if !raw_url.starts_with("https://") {
+            return Err("unsupported scheme in narinfo URL");
+        }
+        let (url_origin, url_path) =
+            parse_https_origin_and_path(raw_url).map_err(|_| "invalid absolute narinfo URL")?;
+        if url_origin != base_origin {
+            return Err("cross-origin narinfo URL is not allowed");
+        }
+        if has_disallowed_path_segment(url_path) {
+            return Err("path traversal in narinfo URL is not allowed");
+        }
+        return Ok(raw_url.to_string());
+    }
+
+    let rel = raw_url.strip_prefix('/').unwrap_or(raw_url);
+    if rel.is_empty() || rel.starts_with('?') || has_disallowed_path_segment(rel) {
+        return Err("invalid relative narinfo URL");
+    }
+    Ok(format!("{base}/{rel}"))
 }
 
 #[cfg(test)]
@@ -1953,5 +2041,436 @@ mod tests {
             "repeat GET lookups must fetch upstream NAR only once"
         );
         assert_eq!(get_staged, 1, "repeat GET lookups must stage one file");
+    }
+
+    #[test]
+    fn unit_validates_store_path_hash_and_nar_url_restrictions() {
+        let hash = "00000000000000000000000000000000";
+        let other = "11111111111111111111111111111111";
+
+        assert!(is_matching_store_path(
+            &format!("/nix/store/{hash}-hello-1.0"),
+            hash
+        ));
+        assert!(!is_matching_store_path(
+            &format!("/nix/store/{other}-hello-1.0"),
+            hash
+        ));
+        assert!(!is_matching_store_path(
+            &format!("/nix/store/{hash}-"),
+            hash
+        ));
+        assert!(!is_matching_store_path(
+            &format!("/nix/store/{hash}-hello world"),
+            hash
+        ));
+        assert!(!is_matching_store_path(
+            &format!("/nix/store/{hash}-hello\n"),
+            hash
+        ));
+        assert!(!is_matching_store_path(
+            &format!("/nix/store/{hash}-hello/sub"),
+            hash
+        ));
+
+        let base = "https://cache.nixos.org";
+        assert_eq!(
+            resolve_nar_url(base, "nar/abc.nar.xz").unwrap(),
+            "https://cache.nixos.org/nar/abc.nar.xz"
+        );
+        assert_eq!(
+            resolve_nar_url(base, "/nar/abc.nar.xz").unwrap(),
+            "https://cache.nixos.org/nar/abc.nar.xz"
+        );
+        assert_eq!(
+            resolve_nar_url(base, "https://cache.nixos.org/nar/abc.nar.xz").unwrap(),
+            "https://cache.nixos.org/nar/abc.nar.xz"
+        );
+        assert_eq!(
+            resolve_nar_url(base, "https://CACHE.NIXOS.ORG:443/nar/abc.nar.xz").unwrap(),
+            "https://CACHE.NIXOS.ORG:443/nar/abc.nar.xz"
+        );
+
+        // Cross-origin, non-HTTPS schemes, protocol-relative, traversal, backslashes, control chars.
+        assert!(resolve_nar_url(base, "https://evil.example/nar/abc.nar.xz").is_err());
+        assert!(resolve_nar_url(base, "https://cache.nixos.org:8443/nar/abc.nar.xz").is_err());
+        assert!(resolve_nar_url(base, "http://cache.nixos.org/nar/abc.nar.xz").is_err());
+        assert!(resolve_nar_url(base, "file:///etc/passwd").is_err());
+        assert!(resolve_nar_url(base, "//evil.example/nar/abc.nar.xz").is_err());
+        assert!(resolve_nar_url(base, "../secret").is_err());
+        assert!(resolve_nar_url(base, "nar/../../secret").is_err());
+        assert!(resolve_nar_url(base, "/nar/../secret").is_err());
+        assert!(resolve_nar_url(base, "nar/%2e%2e/secret").is_err());
+        assert!(resolve_nar_url(base, "https://cache.nixos.org/nar/../secret").is_err());
+        assert!(resolve_nar_url(base, "nar\\abc.nar.xz").is_err());
+        assert!(resolve_nar_url(base, "nar/abc.nar.xz\r\nX-Test: 1").is_err());
+        assert!(resolve_nar_url(base, "").is_err());
+        assert!(resolve_nar_url(base, "/").is_err());
+    }
+
+    enum MockRouteResponse {
+        Ok(Vec<u8>),
+        Redirect(String),
+    }
+
+    struct RedirectMockHttpsCache {
+        port: u16,
+        ca_path: PathBuf,
+        _dir: tempfile::TempDir,
+        total_requests: Arc<AtomicUsize>,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl RedirectMockHttpsCache {
+        fn start(routes: HashMap<String, MockRouteResponse>) -> Self {
+            Self::start_with_port(move |_| routes)
+        }
+
+        fn start_with_port<F>(build_routes: F) -> Self
+        where
+            F: FnOnce(u16) -> HashMap<String, MockRouteResponse>,
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let mut params = CertificateParams::default();
+            params
+                .distinguished_name
+                .push(DnType::CommonName, "127.0.0.1");
+            params.subject_alt_names = vec![SanType::IpAddress("127.0.0.1".parse().unwrap())];
+            let key = KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            let ca_path = dir.path().join("ca.pem");
+            fs::write(&ca_path, cert.pem()).unwrap();
+
+            let cert_der = CertificateDer::from(cert.der().to_vec());
+            let key_der = PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).unwrap();
+            #[allow(deprecated)]
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let server_cfg = Arc::new(
+                ServerConfig::builder_with_provider(provider)
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_no_client_auth()
+                    .with_single_cert(vec![cert_der], key_der)
+                    .unwrap(),
+            );
+
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let routes = Arc::new(build_routes(port));
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let total_requests = Arc::new(AtomicUsize::new(0));
+            let req_bg = Arc::clone(&total_requests);
+
+            let handle = thread::spawn(move || {
+                let mut workers: Vec<JoinHandle<()>> = Vec::new();
+                for stream in listener.incoming().flatten() {
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
+                    workers.retain(|h| !h.is_finished());
+                    let server_cfg = Arc::clone(&server_cfg);
+                    let routes = Arc::clone(&routes);
+                    let req_bg = Arc::clone(&req_bg);
+                    workers.push(thread::spawn(move || {
+                        let Ok(conn) = rustls::ServerConnection::new(server_cfg) else {
+                            return;
+                        };
+                        let mut tls = rustls::StreamOwned::new(conn, stream);
+                        let mut buf = [0u8; 4096];
+                        let Ok(n) = tls.read(&mut buf) else {
+                            return;
+                        };
+                        req_bg.fetch_add(1, Ordering::AcqRel);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let path = req
+                            .lines()
+                            .next()
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .unwrap_or("/")
+                            .to_string();
+                        match routes.get(&path) {
+                            Some(MockRouteResponse::Ok(body)) => {
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = tls.write_all(resp.as_bytes());
+                                let _ = tls.write_all(body);
+                            }
+                            Some(MockRouteResponse::Redirect(location)) => {
+                                let resp = format!(
+                                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = tls.write_all(resp.as_bytes());
+                            }
+                            None => {
+                                let _ = tls.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                        }
+                        let _ = tls.flush();
+                    }));
+                }
+                for w in workers {
+                    let _ = w.join();
+                }
+            });
+
+            Self {
+                port,
+                ca_path,
+                _dir: dir,
+                total_requests,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn total_requests(&self) -> usize {
+            self.total_requests.load(Ordering::Acquire)
+        }
+    }
+
+    impl Drop for RedirectMockHttpsCache {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn build_signed_narinfo_with_url(
+        upstream_key: &SessionSigningKey,
+        store_path_hash: &str,
+        name: &str,
+        url_field: &str,
+        nar: &[u8],
+    ) -> Vec<u8> {
+        let digest: [u8; 32] = Sha256::digest(nar).into();
+        let nar_hash_str = format!("sha256:{}", encode_nixbase32(&digest));
+        let store_path = format!("/nix/store/{store_path_hash}-{name}");
+        let fp = format!("1;{store_path};{nar_hash_str};{};", nar.len());
+        let sig = upstream_key.sign_fingerprint(&fp);
+        format!(
+            "StorePath: {store_path}\n\
+             URL: {url_field}\n\
+             Compression: none\n\
+             NarHash: {nar_hash_str}\n\
+             NarSize: {}\n\
+             Sig: {sig}\n",
+            nar.len()
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn blocks_cross_origin_narinfo_url_cross_origin_redirect_and_mismatched_store_path() {
+        let upstream_key = SessionSigningKey::generate().unwrap();
+        let nar =
+            NarBuilder::single_regular(true, b"#!/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-sh\n");
+
+        // Second local HTTPS listener representing an internal service that must NEVER be hit.
+        let mut internal_routes = HashMap::new();
+        internal_routes.insert(
+            "/ssrf-probe".to_string(),
+            MockRouteResponse::Ok(nar.clone()),
+        );
+        let internal_listener = RedirectMockHttpsCache::start(internal_routes);
+        let internal_url = format!("https://127.0.0.1:{}/ssrf-probe", internal_listener.port);
+
+        // Hashes for each scenario:
+        let hash_cross_origin_url = "11111111111111111111111111111111";
+        let hash_cross_origin_nar_redir = "22222222222222222222222222222222";
+        let hash_cross_origin_narinfo_redir = "33333333333333333333333333333333";
+        let hash_mismatched_req = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let hash_mismatched_actual = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let hash_leading_slash = "44444444444444444444444444444444";
+        let hash_same_origin_abs = "55555555555555555555555555555555";
+        let hash_same_origin_redir = "66666666666666666666666666666666";
+
+        let upstream = RedirectMockHttpsCache::start_with_port(|upstream_port| {
+            let mut upstream_routes = HashMap::new();
+            // 1. Validly signed narinfo with matching StorePath but cross-origin URL.
+            upstream_routes.insert(
+                format!("/{hash_cross_origin_url}.narinfo"),
+                MockRouteResponse::Ok(build_signed_narinfo_with_url(
+                    &upstream_key,
+                    hash_cross_origin_url,
+                    "ssrf-url",
+                    &internal_url,
+                    &nar,
+                )),
+            );
+            // 2. Validly signed narinfo with relative URL whose NAR endpoint 302-redirects cross-origin.
+            upstream_routes.insert(
+                format!("/{hash_cross_origin_nar_redir}.narinfo"),
+                MockRouteResponse::Ok(build_signed_narinfo_with_url(
+                    &upstream_key,
+                    hash_cross_origin_nar_redir,
+                    "ssrf-redir",
+                    &format!("nar/{hash_cross_origin_nar_redir}.nar"),
+                    &nar,
+                )),
+            );
+            upstream_routes.insert(
+                format!("/nar/{hash_cross_origin_nar_redir}.nar"),
+                MockRouteResponse::Redirect(internal_url.clone()),
+            );
+            // 3. .narinfo endpoint itself 302-redirects cross-origin.
+            upstream_routes.insert(
+                format!("/{hash_cross_origin_narinfo_redir}.narinfo"),
+                MockRouteResponse::Redirect(internal_url.clone()),
+            );
+            // 4. Mismatched StorePath hash (requested bbbb..., signed aaaa... + cross-origin URL).
+            upstream_routes.insert(
+                format!("/{hash_mismatched_req}.narinfo"),
+                MockRouteResponse::Ok(build_signed_narinfo_with_url(
+                    &upstream_key,
+                    hash_mismatched_actual,
+                    "test-pkg",
+                    &internal_url,
+                    &nar,
+                )),
+            );
+            // 5. Legitimate leading-slash relative URL (`/nar/...`).
+            upstream_routes.insert(
+                format!("/{hash_leading_slash}.narinfo"),
+                MockRouteResponse::Ok(build_signed_narinfo_with_url(
+                    &upstream_key,
+                    hash_leading_slash,
+                    "leading-slash",
+                    &format!("/nar/{hash_leading_slash}.nar"),
+                    &nar,
+                )),
+            );
+            upstream_routes.insert(
+                format!("/nar/{hash_leading_slash}.nar"),
+                MockRouteResponse::Ok(nar.clone()),
+            );
+            // 6. Legitimate same-origin absolute https:// URL.
+            upstream_routes.insert(
+                format!("/{hash_same_origin_abs}.narinfo"),
+                MockRouteResponse::Ok(build_signed_narinfo_with_url(
+                    &upstream_key,
+                    hash_same_origin_abs,
+                    "same-origin-abs",
+                    &format!("https://127.0.0.1:{upstream_port}/nar/{hash_same_origin_abs}.nar"),
+                    &nar,
+                )),
+            );
+            upstream_routes.insert(
+                format!("/nar/{hash_same_origin_abs}.nar"),
+                MockRouteResponse::Ok(nar.clone()),
+            );
+            // 7. Legitimate same-origin 302 redirect on NAR fetch.
+            upstream_routes.insert(
+                format!("/{hash_same_origin_redir}.narinfo"),
+                MockRouteResponse::Ok(build_signed_narinfo_with_url(
+                    &upstream_key,
+                    hash_same_origin_redir,
+                    "same-origin-redir",
+                    &format!("nar/{hash_same_origin_redir}.nar"),
+                    &nar,
+                )),
+            );
+            upstream_routes.insert(
+                format!("/nar/{hash_same_origin_redir}.nar"),
+                MockRouteResponse::Redirect(format!(
+                    "https://127.0.0.1:{upstream_port}/nar/{hash_same_origin_redir}-final.nar"
+                )),
+            );
+            upstream_routes.insert(
+                format!("/nar/{hash_same_origin_redir}-final.nar"),
+                MockRouteResponse::Ok(nar.clone()),
+            );
+            upstream_routes
+        });
+
+        // Combine both server CAs so the proxy would trust internal_listener if it ever connected.
+        let ca_dir = tempfile::tempdir().unwrap();
+        let combined_ca = ca_dir.path().join("combined-ca.pem");
+        let mut pem = fs::read_to_string(&upstream.ca_path).unwrap();
+        pem.push('\n');
+        pem.push_str(&fs::read_to_string(&internal_listener.ca_path).unwrap());
+        fs::write(&combined_ca, pem).unwrap();
+
+        let stage = tempfile::tempdir().unwrap();
+        let proxy = RewriteProxy::start(RewriteProxyConfig {
+            target_prefix: *b"/tmp/nAbCd",
+            staging_dir: stage.path().to_path_buf(),
+            upstreams: vec![format!("https://127.0.0.1:{}", upstream.port)],
+            trusted_public_keys: vec![upstream_key.trusted_public_key().to_string()],
+            ca_bundle: Some(combined_ca),
+            max_nar_bytes: DEFAULT_MAX_NAR_BYTES,
+        })
+        .unwrap();
+
+        let token = proxy
+            .substituter_url()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // 1. Cross-origin URL in validly signed .narinfo -> 502, 0 requests to internal listener.
+        let (st, _) = http_get_local(
+            proxy.port(),
+            &format!("/{token}/{hash_cross_origin_url}.narinfo"),
+        );
+        assert_eq!(st, 502);
+        assert_eq!(internal_listener.total_requests(), 0);
+
+        // 2. Cross-origin 302 redirect on NAR fetch -> 502, 0 requests to internal listener.
+        let (st, _) = http_get_local(
+            proxy.port(),
+            &format!("/{token}/{hash_cross_origin_nar_redir}.narinfo"),
+        );
+        assert_eq!(st, 502);
+        assert_eq!(internal_listener.total_requests(), 0);
+
+        // 3. Cross-origin 302 redirect on .narinfo fetch -> 502, 0 requests to internal listener.
+        let (st, _) = http_get_local(
+            proxy.port(),
+            &format!("/{token}/{hash_cross_origin_narinfo_redir}.narinfo"),
+        );
+        assert_eq!(st, 502);
+        assert_eq!(internal_listener.total_requests(), 0);
+
+        // 4. Mismatched StorePath hash -> 502 for both GET and HEAD, 0 requests to internal listener.
+        let (st_get, _) = http_get_local(
+            proxy.port(),
+            &format!("/{token}/{hash_mismatched_req}.narinfo"),
+        );
+        assert_eq!(st_get, 502);
+        let (st_head, _, _) = http_head_local(
+            proxy.port(),
+            &format!("/{token}/{hash_mismatched_req}.narinfo"),
+        );
+        assert_eq!(st_head, 502);
+        assert_eq!(internal_listener.total_requests(), 0);
+        assert!(list_staging_files(stage.path()).is_empty());
+
+        // 5-7. Legitimate leading-slash relative URL, same-origin absolute URL, and same-origin 302
+        //      redirect all resolve, rewrite, and serve cleanly.
+        for valid_hash in [
+            hash_leading_slash,
+            hash_same_origin_abs,
+            hash_same_origin_redir,
+        ] {
+            let (st_ok, _) =
+                http_get_local(proxy.port(), &format!("/{token}/{valid_hash}.narinfo"));
+            assert_eq!(st_ok, 200, "expected 200 for {valid_hash}");
+            let (st_nar, nar_body) =
+                http_get_local(proxy.port(), &format!("/{token}/nar/{valid_hash}.nar"));
+            assert_eq!(st_nar, 200, "expected 200 NAR for {valid_hash}");
+            assert!(nar_body.windows(10).any(|w| w == b"/tmp/nAbCd"));
+            assert!(nar_body.windows(10).all(|w| w != b"/nix/store"));
+        }
+        assert_eq!(internal_listener.total_requests(), 0);
     }
 }
