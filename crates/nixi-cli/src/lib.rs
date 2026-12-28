@@ -306,7 +306,8 @@ fn dispatch_action(action: Action, stdout: &mut dyn Write, stderr: &mut dyn Writ
             };
             let fallback_ca = paths.fallback_ca_bundle();
             let ca_bundle = resolve_ca_bundle(Some(&fallback_ca));
-            let opts = SelfUpdateOptions::production(current_exe, ca_bundle, check);
+            let opts =
+                SelfUpdateOptions::production(current_exe, cfg.nixi_home.clone(), ca_bundle, check);
             match run_self_update(&opts) {
                 Ok(SelfUpdateOutcome::AlreadyUpToDate {
                     current_version,
@@ -339,7 +340,7 @@ fn dispatch_action(action: Action, stdout: &mut dyn Write, stderr: &mut dyn Writ
                     verified_checksum,
                 }) => {
                     let suffix = if verified_checksum {
-                        " (SHA-256 verified)"
+                        " (Ed25519 & SHA-256 verified)"
                     } else {
                         ""
                     };

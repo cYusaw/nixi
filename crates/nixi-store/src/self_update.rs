@@ -1,45 +1,64 @@
 //! GitHub Releases in-place self-update (`nixi self-update [--check]`).
 //!
 //! Queries the GitHub Releases API over strict TLS, compares `tag_name` against the compiled-in
-//! version, optionally verifies the published `SHA256SUMS.txt` digest, and atomically replaces
-//! the running binary via sibling temp file + `chmod 0755` + `rename(2)`.
+//! version, validates trusted release download hosts, verifies a detached Ed25519 signature over
+//! the published `SHA256SUMS.txt` file against the pinned release public key, enforces SHA-256
+//! digest matching, runs a pre-swap ABI smoke check, creates a zero-gap backup, and atomically
+//! replaces the running binary via sibling temp file + `chmod 0755` + `rename(2)`.
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
+use std::process::Command;
 use std::time::Duration;
 
 use nixi_core::error::{NixiError, Result};
+use nixi_core::internal::INTERNAL_ABI_CHECK_ARG;
 use nixi_core::nixbase32::hex_decode;
 use nixi_platform::fs::fsync_dir;
 use nixi_platform::network::{
     HttpsGetError, UPDATE_DOWNLOAD_IDLE_TIMEOUT, UPDATE_MANIFEST_TIMEOUT, https_get_bytes,
     https_get_stream,
 };
+use nixi_platform::process::run_command_with_timeout;
+use ring::signature::{ED25519, UnparsedPublicKey};
 use sha2::{Digest, Sha256};
 
 use crate::narinfo::constant_time_eq;
+use crate::update::{PINNED_RELEASE_PUBKEY, decode_ed25519_sig};
 
 /// Default GitHub Releases API endpoint for `nixi self-update`.
 pub const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/not-lucky/nixi/releases/latest";
 
+/// Default trusted GitHub release download hosts for `nixi self-update`.
+pub const DEFAULT_ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
 const MAX_API_JSON_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CHECKSUM_BYTES: usize = 256 * 1024;
+const MAX_SIG_BYTES: usize = 512;
 const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Configuration for `nixi self-update [--check]`.
 #[derive(Debug, Clone)]
 pub struct SelfUpdateOptions {
     pub api_url: String,
+    pub pinned_public_key: [u8; 32],
+    pub allowed_download_hosts: Vec<String>,
     pub current_version: String,
     pub arch: String,
     pub current_exe_path: PathBuf,
+    pub nixi_home: PathBuf,
     pub ca_bundle: Option<PathBuf>,
     pub check_only: bool,
     pub timeout_api: Duration,
     pub timeout_download_idle: Duration,
+    pub abi_check_timeout: Duration,
 }
 
 impl SelfUpdateOptions {
@@ -47,18 +66,26 @@ impl SelfUpdateOptions {
     #[must_use]
     pub fn production(
         current_exe_path: PathBuf,
+        nixi_home: PathBuf,
         ca_bundle: Option<PathBuf>,
         check_only: bool,
     ) -> Self {
         Self {
             api_url: GITHUB_LATEST_RELEASE_URL.to_string(),
+            pinned_public_key: PINNED_RELEASE_PUBKEY,
+            allowed_download_hosts: DEFAULT_ALLOWED_DOWNLOAD_HOSTS
+                .iter()
+                .map(|host| (*host).to_string())
+                .collect(),
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             arch: std::env::consts::ARCH.to_string(),
             current_exe_path,
+            nixi_home,
             ca_bundle,
             check_only,
             timeout_api: UPDATE_MANIFEST_TIMEOUT,
             timeout_download_idle: UPDATE_DOWNLOAD_IDLE_TIMEOUT,
+            abi_check_timeout: Duration::from_secs(5),
         }
     }
 }
@@ -96,8 +123,17 @@ pub struct GitHubAsset {
     pub browser_download_url: String,
 }
 
-/// Executes `nixi self-update [--check]` over strict TLS.
+/// Executes `nixi self-update [--check]` over strict TLS with pinned Ed25519 verification.
 pub fn run_self_update(opts: &SelfUpdateOptions) -> Result<SelfUpdateOutcome> {
+    // Fail closed before any network I/O on binary replacement if the binary was compiled
+    // with the placeholder release public key rather than a real offline Ed25519 key.
+    if !opts.check_only && constant_time_eq(&opts.pinned_public_key, &PINNED_RELEASE_PUBKEY) {
+        return Err(NixiError::security(
+            "production Ed25519 release signing key is not yet configured in this build",
+        )
+        .with_tip("download updates manually from https://github.com/not-lucky/nixi/releases/"));
+    }
+
     let api_bytes = https_get_bytes(
         &opts.api_url,
         opts.ca_bundle.as_deref(),
@@ -135,6 +171,11 @@ pub fn run_self_update(opts: &SelfUpdateOptions) -> Result<SelfUpdateOutcome> {
             ))
         })?;
 
+    validate_download_url(
+        &binary_asset.browser_download_url,
+        &opts.allowed_download_hosts,
+    )?;
+
     if opts.check_only {
         return Ok(SelfUpdateOutcome::UpdateAvailable {
             current_version: current_clean,
@@ -143,14 +184,8 @@ pub fn run_self_update(opts: &SelfUpdateOptions) -> Result<SelfUpdateOutcome> {
         });
     }
 
-    if !binary_asset.browser_download_url.starts_with("https://") {
-        return Err(NixiError::security(
-            "release asset download URL must use https://",
-        ));
-    }
-
-    // Verify checksum if a checksum asset is published alongside the release.
-    let expected_sha256 = fetch_optional_checksum(&release.assets, &asset_name, opts)?;
+    // Require an Ed25519-signed checksum file containing the SHA-256 entry for `asset_name`.
+    let expected_sha256 = fetch_verified_checksum(&release.assets, &asset_name, opts)?;
 
     let parent = opts.current_exe_path.parent().ok_or_else(|| {
         NixiError::general(format!(
@@ -159,7 +194,9 @@ pub fn run_self_update(opts: &SelfUpdateOptions) -> Result<SelfUpdateOutcome> {
         ))
     })?;
     let temp_path = parent.join(format!(".nixi-self-update.{}.tmp", std::process::id()));
+    let backup_path = parent.join(format!(".nixi-self-update-prev-{}.bak", std::process::id()));
     let _ = fs::remove_file(&temp_path);
+    let _ = fs::remove_file(&backup_path);
 
     let swap_result = (|| -> Result<()> {
         let mut stream = https_get_stream(
@@ -211,9 +248,7 @@ pub fn run_self_update(opts: &SelfUpdateOptions) -> Result<SelfUpdateOutcome> {
         }
 
         let actual_digest: [u8; 32] = hasher.finalize().into();
-        if let Some(expected) = expected_sha256
-            && !constant_time_eq(&actual_digest, &expected)
-        {
+        if !constant_time_eq(&actual_digest, &expected_sha256) {
             return Err(NixiError::security(format!(
                 "SHA-256 checksum mismatch for release asset '{asset_name}'"
             )));
@@ -228,6 +263,38 @@ pub fn run_self_update(opts: &SelfUpdateOptions) -> Result<SelfUpdateOutcome> {
             NixiError::general("failed setting executable permissions on updated binary")
                 .with_detail(e.to_string())
         })?;
+
+        // Run pre-swap internal ABI smoke check before replacing the running binary.
+        let mut abi_cmd = Command::new(&temp_path);
+        abi_cmd
+            .arg(INTERNAL_ABI_CHECK_ARG)
+            .env("NIXI_HOME", &opts.nixi_home);
+        let abi_out = run_command_with_timeout(&mut abi_cmd, opts.abi_check_timeout);
+        match abi_out {
+            Ok(out) if out.success() => {}
+            Ok(out) => {
+                return Err(NixiError::general(format!(
+                    "pre-swap ABI check failed (code {:?}): {}",
+                    out.status_code,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            Err(e) => {
+                return Err(NixiError::general(format!(
+                    "pre-swap ABI check failed: {e}"
+                )));
+            }
+        }
+
+        // Create zero-gap rollback backup before atomic rename(2) swap.
+        if fs::hard_link(&opts.current_exe_path, &backup_path).is_err()
+            && let Err(e) = fs::copy(&opts.current_exe_path, &backup_path)
+        {
+            return Err(NixiError::general(format!(
+                "failed to create backup of current nixi binary: {e}"
+            )));
+        }
+
         fs::rename(&temp_path, &opts.current_exe_path).map_err(|e| {
             NixiError::general(format!(
                 "failed atomically replacing '{}'",
@@ -236,43 +303,141 @@ pub fn run_self_update(opts: &SelfUpdateOptions) -> Result<SelfUpdateOutcome> {
             .with_detail(e.to_string())
         })?;
         let _ = fsync_dir(parent);
+        let _ = fs::remove_file(&backup_path);
         Ok(())
     })();
 
     if let Err(err) = swap_result {
         let _ = fs::remove_file(&temp_path);
+        let _ = fs::remove_file(&backup_path);
         return Err(err);
     }
 
     Ok(SelfUpdateOutcome::Updated {
         from_version: current_clean,
         to_version: latest_clean,
-        verified_checksum: expected_sha256.is_some(),
+        verified_checksum: true,
     })
 }
 
-fn fetch_optional_checksum(
+/// Validates that a release download URL uses `https://`, has no userinfo or control chars,
+/// and targets an exact host in `allowed_hosts`.
+pub fn validate_download_url(url: &str, allowed_hosts: &[String]) -> Result<()> {
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(NixiError::security(
+            "release asset download URL contains whitespace or control characters",
+        ));
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(NixiError::security(
+            "release asset download URL must use https://",
+        ));
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err(NixiError::security(
+            "release asset download URL has an empty host",
+        ));
+    }
+    if authority.contains('@') {
+        return Err(NixiError::security(
+            "release asset download URL must not contain userinfo",
+        ));
+    }
+
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, tail)) = after_open.split_once(']') else {
+            return Err(NixiError::security(
+                "release asset download URL has malformed IPv6 host",
+            ));
+        };
+        if !tail.is_empty() {
+            let Some(port_str) = tail.strip_prefix(':') else {
+                return Err(NixiError::security(
+                    "release asset download URL has malformed port",
+                ));
+            };
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| NixiError::security("release asset download URL has invalid port"))?;
+            if port == 0 {
+                return Err(NixiError::security(
+                    "release asset download URL has invalid port 0",
+                ));
+            }
+        }
+        ipv6_host
+    } else if let Some((h, port_str)) = authority.split_once(':') {
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| NixiError::security("release asset download URL has invalid port"))?;
+        if port == 0 {
+            return Err(NixiError::security(
+                "release asset download URL has invalid port 0",
+            ));
+        }
+        h
+    } else {
+        authority
+    };
+
+    if host.is_empty() {
+        return Err(NixiError::security(
+            "release asset download URL has an empty host",
+        ));
+    }
+
+    let host_lower = host.to_ascii_lowercase();
+    if !allowed_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&host_lower))
+    {
+        return Err(NixiError::security(format!(
+            "release asset host '{host}' is not in the trusted download host allowlist"
+        )));
+    }
+    Ok(())
+}
+
+fn fetch_verified_checksum(
     assets: &[GitHubAsset],
     asset_name: &str,
     opts: &SelfUpdateOptions,
-) -> Result<Option<[u8; 32]>> {
+) -> Result<[u8; 32]> {
     let candidates = [
         "SHA256SUMS.txt".to_string(),
         format!("SHA256SUMS-{}.txt", opts.arch),
         format!("{asset_name}.sha256"),
     ];
-    let Some(checksum_asset) = candidates
+    let checksum_asset = candidates
         .iter()
         .find_map(|name| assets.iter().find(|a| a.name == *name))
-    else {
-        return Ok(None);
-    };
+        .ok_or_else(|| {
+            NixiError::security(format!(
+                "release is missing a required SHA-256 checksum asset (expected one of: {})",
+                candidates.join(", ")
+            ))
+        })?;
 
-    if !checksum_asset.browser_download_url.starts_with("https://") {
-        return Err(NixiError::security(
-            "release checksum asset URL must use https://",
-        ));
-    }
+    let sig_asset_name = format!("{}.sig", checksum_asset.name);
+    let sig_asset = assets
+        .iter()
+        .find(|a| a.name == sig_asset_name)
+        .ok_or_else(|| {
+            NixiError::security(format!(
+                "release is missing required Ed25519 signature asset '{sig_asset_name}'"
+            ))
+        })?;
+
+    validate_download_url(
+        &checksum_asset.browser_download_url,
+        &opts.allowed_download_hosts,
+    )?;
+    validate_download_url(
+        &sig_asset.browser_download_url,
+        &opts.allowed_download_hosts,
+    )?;
 
     let bytes = https_get_bytes(
         &checksum_asset.browser_download_url,
@@ -282,15 +447,33 @@ fn fetch_optional_checksum(
         MAX_CHECKSUM_BYTES,
     )
     .map_err(map_https_err)?;
+    let sig_raw = https_get_bytes(
+        &sig_asset.browser_download_url,
+        opts.ca_bundle.as_deref(),
+        opts.timeout_api,
+        opts.timeout_api,
+        MAX_SIG_BYTES,
+    )
+    .map_err(map_https_err)?;
+
+    // Verify detached Ed25519 signature over raw checksum bytes BEFORE parsing.
+    let sig = decode_ed25519_sig(&sig_raw)?;
+    let verifier = UnparsedPublicKey::new(&ED25519, &opts.pinned_public_key);
+    verifier.verify(&bytes, &sig).map_err(|_| {
+        NixiError::security(format!(
+            "release checksum file '{}' failed Ed25519 signature verification",
+            checksum_asset.name
+        ))
+    })?;
+
     let text = std::str::from_utf8(&bytes)
         .map_err(|_| NixiError::security("release checksum file is not valid UTF-8"))?;
-    let digest = parse_sha256sums_for_asset(text, asset_name).ok_or_else(|| {
+    parse_sha256sums_for_asset(text, asset_name).ok_or_else(|| {
         NixiError::security(format!(
             "checksum file '{}' does not contain a valid SHA-256 entry for '{asset_name}'",
             checksum_asset.name
         ))
-    })?;
-    Ok(Some(digest))
+    })
 }
 
 /// Parses a `sha256sum` file (or single-hash `.sha256` file) for `asset_name`.
@@ -744,5 +927,67 @@ mod tests {
         assert!(parse_sha256sums_for_asset(&with_dir, "nixi-x86_64-linux").is_some());
         let single_hash = format!("{hex}\n");
         assert!(parse_sha256sums_for_asset(&single_hash, "nixi-x86_64-linux").is_some());
+    }
+
+    #[test]
+    fn production_placeholder_pubkey_fails_closed_without_network() {
+        let opts = SelfUpdateOptions::production(
+            PathBuf::from("/tmp/nixi"),
+            PathBuf::from("/tmp/nixi-home"),
+            None,
+            false,
+        );
+        let err = run_self_update(&opts).unwrap_err();
+        assert_eq!(err.exit_code(), nixi_core::exit_code::SECURITY);
+        assert!(err.to_string().contains("signing key"));
+    }
+
+    #[test]
+    fn validate_download_url_enforces_https_and_host_allowlist() {
+        let allowed: Vec<String> = DEFAULT_ALLOWED_DOWNLOAD_HOSTS
+            .iter()
+            .map(|h| (*h).to_string())
+            .collect();
+
+        assert!(
+            validate_download_url(
+                "https://github.com/not-lucky/nixi/releases/download/v0.6.0/nixi-x86_64-linux",
+                &allowed
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_download_url(
+                "https://objects.githubusercontent.com/github-production-release-asset/nixi",
+                &allowed
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_download_url(
+                "https://GITHUB.COM:443/not-lucky/nixi/releases/download/v0.6.0/SHA256SUMS.txt",
+                &allowed
+            )
+            .is_ok()
+        );
+
+        // Non-HTTPS, untrusted host, subdomain spoofing, userinfo, and query confusion must fail.
+        for bad in [
+            "http://github.com/not-lucky/nixi/releases/download/v0.6.0/nixi-x86_64-linux",
+            "https://untrusted-update-host.example/nixi-x86_64-linux",
+            "https://evil-github.com/nixi-x86_64-linux",
+            "https://attacker.github.com/nixi-x86_64-linux",
+            "https://github.com@untrusted-update-host.example/nixi-x86_64-linux",
+            "https://untrusted-update-host.example?github.com/nixi",
+            "https://github.com:0/nixi",
+            "https://github.com/nixi\n",
+        ] {
+            let err = validate_download_url(bad, &allowed).unwrap_err();
+            assert_eq!(
+                err.exit_code(),
+                nixi_core::exit_code::SECURITY,
+                "expected security error for '{bad}'"
+            );
+        }
     }
 }
