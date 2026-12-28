@@ -614,23 +614,25 @@ fn forced_rewrite_engine_hard_fails_exit_3_on_squatted_slot() {
 fn self_update_checks_verifies_checksum_and_atomically_replaces_binary() {
     let dir = tempfile::tempdir().unwrap();
     let exe_path = dir.path().join("nixi");
-    fs::write(&exe_path, b"#!/bin/sh\necho old-version\n").unwrap();
+    let nixi_home = dir.path().join(".nixi");
+    let old_binary = b"#!/bin/sh\necho old-version\n".to_vec();
+    fs::write(&exe_path, &old_binary).unwrap();
     fs::set_permissions(&exe_path, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let new_binary = b"#!/bin/sh\necho new-version-0.6.0\n".to_vec();
+    let (kp, pubkey) = gen_ed25519();
+    let (other_kp, _other_pubkey) = gen_ed25519();
+
+    let new_binary = b"#!/bin/sh\n\
+if [ \"$1\" = \"--__nixi-internal-abi-check\" ]; then exit 0; fi\n\
+echo new-version-0.6.0\n"
+        .to_vec();
+    let abi_fail_binary =
+        b"#!/bin/sh\nif [ \"$1\" = \"--__nixi-internal-abi-check\" ]; then exit 9; fi\nexit 0\n"
+            .to_vec();
     let new_sha256 = hex_encode(&Sha256::digest(&new_binary));
+    let abi_fail_sha256 = hex_encode(&Sha256::digest(&abi_fail_binary));
     let asset_name = format!("nixi-{}-linux", std::env::consts::ARCH);
 
-    // Start a mock HTTPS server with placeholder port replaced once bound.
-    // We serve two release endpoints: `/latest-ok` (matching checksum) and `/latest-bad-sum`.
-    let placeholder_routes = HashMap::new();
-    let probe = MockHttpsServer::start(placeholder_routes);
-    drop(probe);
-
-    // Bind routes using a two-step local TLS server helper via MockHttpsServer:
-    // since MockHttpsServer binds an ephemeral port, serve release JSON with relative-path-matched
-    // URLs? Wait: `https_get_stream` requires full `https://127.0.0.1:<port>/...` URLs.
-    // Let's test `run_self_update` with a dedicated small server that injects its own port.
     let srv_dir = tempfile::tempdir().unwrap();
     let mut params = CertificateParams::default();
     params
@@ -660,12 +662,27 @@ fn self_update_checks_verifies_checksum_and_atomically_replaces_binary() {
     let port = listener.local_addr().unwrap().port();
     let base = format!("https://127.0.0.1:{port}");
 
+    let sums_ok = format!("{new_sha256}  {asset_name}\n").into_bytes();
+    let sums_ok_sig = kp.sign(&sums_ok).as_ref().to_vec();
+    let mut sums_ok_sig_tampered = sums_ok_sig.clone();
+    sums_ok_sig_tampered[0] ^= 0x55;
+    let sums_ok_sig_wrong_key = other_kp.sign(&sums_ok).as_ref().to_vec();
+
+    let sums_bad =
+        format!("0000000000000000000000000000000000000000000000000000000000000000  {asset_name}\n")
+            .into_bytes();
+    let sums_bad_sig = kp.sign(&sums_bad).as_ref().to_vec();
+
+    let sums_abi_fail = format!("{abi_fail_sha256}  {asset_name}\n").into_bytes();
+    let sums_abi_fail_sig = kp.sign(&sums_abi_fail).as_ref().to_vec();
+
     let release_ok_json = format!(
         r#"{{
             "tag_name": "v0.6.0",
             "assets": [
                 {{ "name": "{asset_name}", "browser_download_url": "{base}/bin" }},
-                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{base}/sums-ok" }}
+                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{base}/sums-ok" }},
+                {{ "name": "SHA256SUMS.txt.sig", "browser_download_url": "{base}/sums-ok.sig" }}
             ]
         }}"#
     );
@@ -674,7 +691,75 @@ fn self_update_checks_verifies_checksum_and_atomically_replaces_binary() {
             "tag_name": "v0.6.0",
             "assets": [
                 {{ "name": "{asset_name}", "browser_download_url": "{base}/bin" }},
-                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{base}/sums-bad" }}
+                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{base}/sums-bad" }},
+                {{ "name": "SHA256SUMS.txt.sig", "browser_download_url": "{base}/sums-bad.sig" }}
+            ]
+        }}"#
+    );
+    let release_no_sums_json = format!(
+        r#"{{
+            "tag_name": "v0.6.0",
+            "assets": [
+                {{ "name": "{asset_name}", "browser_download_url": "{base}/bin" }}
+            ]
+        }}"#
+    );
+    let release_no_sig_json = format!(
+        r#"{{
+            "tag_name": "v0.6.0",
+            "assets": [
+                {{ "name": "{asset_name}", "browser_download_url": "{base}/bin" }},
+                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{base}/sums-ok" }}
+            ]
+        }}"#
+    );
+    let release_tampered_sig_json = format!(
+        r#"{{
+            "tag_name": "v0.6.0",
+            "assets": [
+                {{ "name": "{asset_name}", "browser_download_url": "{base}/bin" }},
+                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{base}/sums-ok" }},
+                {{ "name": "SHA256SUMS.txt.sig", "browser_download_url": "{base}/sums-ok-tampered.sig" }}
+            ]
+        }}"#
+    );
+    let release_wrong_key_sig_json = format!(
+        r#"{{
+            "tag_name": "v0.6.0",
+            "assets": [
+                {{ "name": "{asset_name}", "browser_download_url": "{base}/bin" }},
+                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{base}/sums-ok" }},
+                {{ "name": "SHA256SUMS.txt.sig", "browser_download_url": "{base}/sums-ok-wrong-key.sig" }}
+            ]
+        }}"#
+    );
+    let release_untrusted_bin_host_json = format!(
+        r#"{{
+            "tag_name": "v0.6.0",
+            "assets": [
+                {{ "name": "{asset_name}", "browser_download_url": "https://untrusted-update-host.example/{asset_name}" }},
+                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{base}/sums-ok" }},
+                {{ "name": "SHA256SUMS.txt.sig", "browser_download_url": "{base}/sums-ok.sig" }}
+            ]
+        }}"#
+    );
+    let release_untrusted_sig_host_json = format!(
+        r#"{{
+            "tag_name": "v0.6.0",
+            "assets": [
+                {{ "name": "{asset_name}", "browser_download_url": "{base}/bin" }},
+                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{base}/sums-ok" }},
+                {{ "name": "SHA256SUMS.txt.sig", "browser_download_url": "https://untrusted-update-host.example/SHA256SUMS.txt.sig" }}
+            ]
+        }}"#
+    );
+    let release_abi_fail_json = format!(
+        r#"{{
+            "tag_name": "v0.6.0",
+            "assets": [
+                {{ "name": "{asset_name}", "browser_download_url": "{base}/bin-abi-fail" }},
+                {{ "name": "SHA256SUMS.txt", "browser_download_url": "{base}/sums-abi-fail" }},
+                {{ "name": "SHA256SUMS.txt.sig", "browser_download_url": "{base}/sums-abi-fail.sig" }}
             ]
         }}"#
     );
@@ -685,16 +770,44 @@ fn self_update_checks_verifies_checksum_and_atomically_replaces_binary() {
         "/latest-bad-sum".to_string(),
         release_bad_sum_json.into_bytes(),
     );
+    routes.insert(
+        "/latest-no-sums".to_string(),
+        release_no_sums_json.into_bytes(),
+    );
+    routes.insert(
+        "/latest-no-sig".to_string(),
+        release_no_sig_json.into_bytes(),
+    );
+    routes.insert(
+        "/latest-tampered-sig".to_string(),
+        release_tampered_sig_json.into_bytes(),
+    );
+    routes.insert(
+        "/latest-wrong-key-sig".to_string(),
+        release_wrong_key_sig_json.into_bytes(),
+    );
+    routes.insert(
+        "/latest-untrusted-bin-host".to_string(),
+        release_untrusted_bin_host_json.into_bytes(),
+    );
+    routes.insert(
+        "/latest-untrusted-sig-host".to_string(),
+        release_untrusted_sig_host_json.into_bytes(),
+    );
+    routes.insert(
+        "/latest-abi-fail".to_string(),
+        release_abi_fail_json.into_bytes(),
+    );
     routes.insert("/bin".to_string(), new_binary.clone());
-    routes.insert(
-        "/sums-ok".to_string(),
-        format!("{new_sha256}  {asset_name}\n").into_bytes(),
-    );
-    routes.insert(
-        "/sums-bad".to_string(),
-        format!("0000000000000000000000000000000000000000000000000000000000000000  {asset_name}\n")
-            .into_bytes(),
-    );
+    routes.insert("/bin-abi-fail".to_string(), abi_fail_binary);
+    routes.insert("/sums-ok".to_string(), sums_ok);
+    routes.insert("/sums-ok.sig".to_string(), sums_ok_sig);
+    routes.insert("/sums-ok-tampered.sig".to_string(), sums_ok_sig_tampered);
+    routes.insert("/sums-ok-wrong-key.sig".to_string(), sums_ok_sig_wrong_key);
+    routes.insert("/sums-bad".to_string(), sums_bad);
+    routes.insert("/sums-bad.sig".to_string(), sums_bad_sig);
+    routes.insert("/sums-abi-fail".to_string(), sums_abi_fail);
+    routes.insert("/sums-abi-fail.sig".to_string(), sums_abi_fail_sig);
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_c = Arc::clone(&stop);
@@ -746,18 +859,23 @@ fn self_update_checks_verifies_checksum_and_atomically_replaces_binary() {
         }
     });
 
-    // 1. Already up to date when current >= latest.
-    let up_to_date = run_self_update(&SelfUpdateOptions {
-        api_url: format!("{base}/latest-ok"),
-        current_version: "0.6.0".to_string(),
+    let make_opts = |endpoint: &str, current_version: &str, check_only: bool| SelfUpdateOptions {
+        api_url: format!("{base}{endpoint}"),
+        pinned_public_key: pubkey,
+        allowed_download_hosts: vec!["127.0.0.1".to_string()],
+        current_version: current_version.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         current_exe_path: exe_path.clone(),
+        nixi_home: nixi_home.clone(),
         ca_bundle: Some(ca_path.clone()),
-        check_only: false,
+        check_only,
         timeout_api: Duration::from_secs(5),
         timeout_download_idle: Duration::from_secs(5),
-    })
-    .unwrap();
+        abi_check_timeout: Duration::from_secs(5),
+    };
+
+    // 1. Already up to date when current >= latest.
+    let up_to_date = run_self_update(&make_opts("/latest-ok", "0.6.0", false)).unwrap();
     assert_eq!(
         up_to_date,
         SelfUpdateOutcome::AlreadyUpToDate {
@@ -767,17 +885,7 @@ fn self_update_checks_verifies_checksum_and_atomically_replaces_binary() {
     );
 
     // 2. `--check` reports UpdateAvailable without modifying the binary.
-    let check_res = run_self_update(&SelfUpdateOptions {
-        api_url: format!("{base}/latest-ok"),
-        current_version: "0.5.1".to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-        current_exe_path: exe_path.clone(),
-        ca_bundle: Some(ca_path.clone()),
-        check_only: true,
-        timeout_api: Duration::from_secs(5),
-        timeout_download_idle: Duration::from_secs(5),
-    })
-    .unwrap();
+    let check_res = run_self_update(&make_opts("/latest-ok", "0.5.1", true)).unwrap();
     assert_eq!(
         check_res,
         SelfUpdateOutcome::UpdateAvailable {
@@ -786,41 +894,40 @@ fn self_update_checks_verifies_checksum_and_atomically_replaces_binary() {
             asset_name: asset_name.clone(),
         }
     );
-    assert_eq!(
-        fs::read(&exe_path).unwrap(),
-        b"#!/bin/sh\necho old-version\n"
-    );
+    assert_eq!(fs::read(&exe_path).unwrap(), old_binary);
 
-    // 3. Mismatched SHA256SUMS.txt fails closed with SECURITY exit code and leaves binary intact.
-    let bad_sum = run_self_update(&SelfUpdateOptions {
-        api_url: format!("{base}/latest-bad-sum"),
-        current_version: "0.5.1".to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-        current_exe_path: exe_path.clone(),
-        ca_bundle: Some(ca_path.clone()),
-        check_only: false,
-        timeout_api: Duration::from_secs(5),
-        timeout_download_idle: Duration::from_secs(5),
-    })
-    .unwrap_err();
-    assert_eq!(bad_sum.exit_code(), exit_code::SECURITY);
-    assert_eq!(
-        fs::read(&exe_path).unwrap(),
-        b"#!/bin/sh\necho old-version\n"
-    );
+    // 3. Missing SHA256SUMS.txt, missing .sig, tampered .sig, wrong key, bad digest, and
+    //    untrusted download hosts must all fail closed with SECURITY and leave binary intact.
+    for endpoint in [
+        "/latest-no-sums",
+        "/latest-no-sig",
+        "/latest-tampered-sig",
+        "/latest-wrong-key-sig",
+        "/latest-bad-sum",
+        "/latest-untrusted-bin-host",
+        "/latest-untrusted-sig-host",
+    ] {
+        let err = run_self_update(&make_opts(endpoint, "0.5.1", false)).unwrap_err();
+        assert_eq!(
+            err.exit_code(),
+            exit_code::SECURITY,
+            "expected SECURITY error for endpoint {endpoint}, got: {err}"
+        );
+        assert_eq!(
+            fs::read(&exe_path).unwrap(),
+            old_binary,
+            "binary was modified on failed endpoint {endpoint}"
+        );
+    }
 
-    // 4. Valid checksum downloads, chmods +x, and atomically replaces the binary.
-    let updated = run_self_update(&SelfUpdateOptions {
-        api_url: format!("{base}/latest-ok"),
-        current_version: "0.5.1".to_string(),
-        arch: std::env::consts::ARCH.to_string(),
-        current_exe_path: exe_path.clone(),
-        ca_bundle: Some(ca_path.clone()),
-        check_only: false,
-        timeout_api: Duration::from_secs(5),
-        timeout_download_idle: Duration::from_secs(5),
-    })
-    .unwrap();
+    // 4. Pre-swap ABI smoke check failure must abort before replacing the binary.
+    let abi_err = run_self_update(&make_opts("/latest-abi-fail", "0.5.1", false)).unwrap_err();
+    assert_eq!(abi_err.exit_code(), exit_code::GENERAL);
+    assert!(abi_err.to_string().contains("ABI check failed"));
+    assert_eq!(fs::read(&exe_path).unwrap(), old_binary);
+
+    // 5. Valid Ed25519 signature + SHA-256 + passing ABI check atomically replaces the binary.
+    let updated = run_self_update(&make_opts("/latest-ok", "0.5.1", false)).unwrap();
     assert_eq!(
         updated,
         SelfUpdateOutcome::Updated {

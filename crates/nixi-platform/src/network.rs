@@ -222,6 +222,17 @@ pub enum HttpsGetError {
     Network(String),
 }
 
+/// Redirect handling policy for strict-TLS HTTPS requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RedirectPolicy {
+    /// Follow up to 5 HTTPS redirects across any host (default, e.g., GitHub Releases CDN).
+    #[default]
+    FollowHttps,
+    /// Follow up to 5 HTTPS redirects only when scheme (`https`), host (ASCII case-insensitive),
+    /// and port match the initial request URL's origin.
+    SameOriginOnly,
+}
+
 /// Streaming HTTPS response body that owns its `BufReader<StreamOwned<...>>` so zero buffered
 /// bytes are discarded after header parsing.
 ///
@@ -471,6 +482,13 @@ fn redact_proxy_url(proxy_url: &str) -> String {
     }
 }
 
+/// Canonical `https://` origin (ASCII-lowercased host and port, defaulting to 443).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpsOrigin {
+    pub host: String,
+    pub port: u16,
+}
+
 struct ParsedHttpsUrl<'a> {
     host: &'a str,
     port: u16,
@@ -478,37 +496,28 @@ struct ParsedHttpsUrl<'a> {
 }
 
 fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl<'_>, String> {
+    if url.chars().any(is_disallowed_url_char) || url.contains('\\') || url.contains('#') {
+        return Err(format!(
+            "invalid characters in HTTPS URL: '{}'",
+            redact_url(url)
+        ));
+    }
     let rest = url
         .strip_prefix("https://")
         .ok_or_else(|| format!("URL must use https:// scheme: '{}'", redact_url(url)))?;
-    if rest.chars().any(is_disallowed_url_char) {
-        return Err(format!(
-            "URL contains disallowed control or whitespace character: '{}'",
-            redact_url(url)
-        ));
-    }
-    if rest.contains('#') {
-        return Err(format!(
-            "URL must not contain fragment '#': '{}'",
-            redact_url(url)
-        ));
-    }
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    if authority.contains('?') {
-        return Err(format!(
-            "URL authority must not contain '?': '{}'",
-            redact_url(url)
-        ));
+    if authority.contains('@') || authority.contains('?') {
+        return Err(format!("invalid authority in '{}'", redact_url(url)));
     }
-    let (host, port) = if let Some(bracket_end) = authority.find(']') {
-        let h = authority
-            .strip_prefix('[')
-            .and_then(|s| s.get(..bracket_end - 1))
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let bracket_end = after_open
+            .find(']')
             .ok_or_else(|| format!("invalid IPv6 host in '{}'", redact_url(url)))?;
-        let after_bracket = authority.get(bracket_end + 1..).unwrap_or("");
+        let h = &after_open[..bracket_end];
+        let after_bracket = &after_open[bracket_end + 1..];
         let p = if after_bracket.is_empty() {
             443
         } else if let Some(p_str) = after_bracket.strip_prefix(':') {
@@ -519,18 +528,38 @@ fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl<'_>, String> {
             return Err(format!("invalid IPv6 authority in '{}'", redact_url(url)));
         };
         (h, p)
-    } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-        let p = p_str
-            .parse::<u16>()
-            .map_err(|_| format!("invalid port in '{}'", redact_url(url)))?;
-        (h, p)
     } else {
-        (authority, 443)
+        if authority.contains('[') || authority.contains(']') {
+            return Err(format!("invalid bracket in host of '{}'", redact_url(url)));
+        }
+        if let Some((h, p_str)) = authority.rsplit_once(':') {
+            if h.contains(':') {
+                return Err(format!("unbracketed IPv6 host in '{}'", redact_url(url)));
+            }
+            let p = p_str
+                .parse::<u16>()
+                .map_err(|_| format!("invalid port in '{}'", redact_url(url)))?;
+            (h, p)
+        } else {
+            (authority, 443)
+        }
     };
     if host.is_empty() {
         return Err(format!("empty host in '{}'", redact_url(url)));
     }
     Ok(ParsedHttpsUrl { host, port, path })
+}
+
+/// Parses an `https://` URL into its canonical [`HttpsOrigin`] and request path.
+pub fn parse_https_origin_and_path(url: &str) -> Result<(HttpsOrigin, &str), String> {
+    let parsed = parse_https_url(url)?;
+    Ok((
+        HttpsOrigin {
+            host: parsed.host.to_ascii_lowercase(),
+            port: parsed.port,
+        },
+        parsed.path,
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -808,6 +837,25 @@ impl HttpsClient {
         connect_timeout: Duration,
         idle_read_timeout: Duration,
     ) -> Result<HttpsResponseStream, HttpsGetError> {
+        self.get_stream_with_redirect_policy(
+            url,
+            ca_bundle_path,
+            connect_timeout,
+            idle_read_timeout,
+            RedirectPolicy::FollowHttps,
+        )
+    }
+
+    /// Performs a strict-TLS HTTP/1.1 `GET` using pooled keep-alive connections and cached
+    /// `ClientConfig` verification with an explicit [`RedirectPolicy`].
+    pub fn get_stream_with_redirect_policy(
+        &self,
+        url: &str,
+        ca_bundle_path: Option<&Path>,
+        connect_timeout: Duration,
+        idle_read_timeout: Duration,
+        redirect_policy: RedirectPolicy,
+    ) -> Result<HttpsResponseStream, HttpsGetError> {
         ensure_ring_provider();
 
         let Some(ca_path) = ca_bundle_path else {
@@ -818,6 +866,12 @@ impl HttpsClient {
         };
         let (client_cfg, ca_fingerprint) =
             load_cached_client_config(ca_path).map_err(HttpsGetError::TlsVerificationFailed)?;
+
+        let initial = parse_https_url(url).map_err(HttpsGetError::TlsVerificationFailed)?;
+        let initial_origin = HttpsOrigin {
+            host: initial.host.to_ascii_lowercase(),
+            port: initial.port,
+        };
 
         let mut current_url = url.to_string();
         let proxy_env = ProxyEnv::from_env();
@@ -936,7 +990,17 @@ impl HttpsClient {
                         redact_url(&loc)
                     )));
                 }
-                let _ = parse_https_url(&loc).map_err(HttpsGetError::TlsVerificationFailed)?;
+                let next_parsed =
+                    parse_https_url(&loc).map_err(HttpsGetError::TlsVerificationFailed)?;
+                if redirect_policy == RedirectPolicy::SameOriginOnly
+                    && (!next_parsed.host.eq_ignore_ascii_case(&initial_origin.host)
+                        || next_parsed.port != initial_origin.port)
+                {
+                    return Err(HttpsGetError::TlsVerificationFailed(format!(
+                        "refusing cross-origin HTTPS redirect to '{}'",
+                        redact_url(&loc)
+                    )));
+                }
                 current_url = loc;
                 continue;
             }
@@ -1009,8 +1073,34 @@ impl HttpsClient {
         idle_read_timeout: Duration,
         max_bytes: usize,
     ) -> Result<Vec<u8>, HttpsGetError> {
-        let mut stream =
-            self.get_stream(url, ca_bundle_path, connect_timeout, idle_read_timeout)?;
+        self.get_bytes_with_redirect_policy(
+            url,
+            ca_bundle_path,
+            connect_timeout,
+            idle_read_timeout,
+            max_bytes,
+            RedirectPolicy::FollowHttps,
+        )
+    }
+
+    /// Fetches a bounded strict-TLS HTTPS response body into memory with an explicit
+    /// [`RedirectPolicy`].
+    pub fn get_bytes_with_redirect_policy(
+        &self,
+        url: &str,
+        ca_bundle_path: Option<&Path>,
+        connect_timeout: Duration,
+        idle_read_timeout: Duration,
+        max_bytes: usize,
+        redirect_policy: RedirectPolicy,
+    ) -> Result<Vec<u8>, HttpsGetError> {
+        let mut stream = self.get_stream_with_redirect_policy(
+            url,
+            ca_bundle_path,
+            connect_timeout,
+            idle_read_timeout,
+            redirect_policy,
+        )?;
         let mut out = Vec::new();
         let mut buf = [0u8; 8192];
         loop {
@@ -2703,5 +2793,120 @@ mod tests {
         drop(tls_stream);
         target_handle.join().unwrap();
         proxy_handle.join().unwrap();
+    }
+
+    #[test]
+    fn same_origin_redirect_policy_blocks_cross_origin_and_allows_same_origin() {
+        let internal_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let internal_hits_bg = Arc::clone(&internal_hits);
+        let internal_server = KeepAliveTestServer::start(move |_req, _conn_id, tls| {
+            internal_hits_bg.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _ = tls.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nsecret",
+            );
+            let _ = tls.flush();
+            false
+        });
+
+        let upstream_port = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let upstream_port_bg = Arc::clone(&upstream_port);
+        let internal_port = internal_server.port;
+        let upstream_server = KeepAliveTestServer::start(move |req, _conn_id, tls| {
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let up = upstream_port_bg.load(std::sync::atomic::Ordering::Acquire);
+            if path == "/redir-same" {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{up}/ok\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                );
+                let _ = tls.write_all(resp.as_bytes());
+            } else if path == "/redir-cross-port" {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{internal_port}/ssrf\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                );
+                let _ = tls.write_all(resp.as_bytes());
+            } else {
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                );
+            }
+            let _ = tls.flush();
+            true
+        });
+        upstream_port.store(upstream_server.port, std::sync::atomic::Ordering::Release);
+
+        // Combine both server CAs so a cross-origin redirect would succeed TLS if not blocked.
+        let combined_dir = tempfile::tempdir().unwrap();
+        let combined_ca = combined_dir.path().join("combined.pem");
+        let mut pem = std::fs::read_to_string(&upstream_server.ca_path).unwrap();
+        pem.push('\n');
+        pem.push_str(&std::fs::read_to_string(&internal_server.ca_path).unwrap());
+        std::fs::write(&combined_ca, pem).unwrap();
+
+        let client = HttpsClient::new();
+        let base = format!("https://127.0.0.1:{}", upstream_server.port);
+
+        // Same-origin redirect succeeds under SameOriginOnly.
+        let ok = client
+            .get_bytes_with_redirect_policy(
+                &format!("{base}/redir-same"),
+                Some(&combined_ca),
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                1024,
+                RedirectPolicy::SameOriginOnly,
+            )
+            .unwrap();
+        assert_eq!(ok, b"ok");
+
+        // Cross-origin redirect is refused BEFORE connecting to internal_server.
+        let err = client
+            .get_bytes_with_redirect_policy(
+                &format!("{base}/redir-cross-port"),
+                Some(&combined_ca),
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+                1024,
+                RedirectPolicy::SameOriginOnly,
+            )
+            .unwrap_err();
+        assert!(matches!(err, HttpsGetError::TlsVerificationFailed(_)));
+        assert_eq!(
+            internal_hits.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "cross-origin redirect must not contact internal server"
+        );
+    }
+
+    #[test]
+    fn parse_https_origin_and_path_rejects_malformed_authorities() {
+        let (origin, path) =
+            parse_https_origin_and_path("https://Cache.NixOS.Org/nar/abc.nar.xz").unwrap();
+        assert_eq!(
+            origin,
+            HttpsOrigin {
+                host: "cache.nixos.org".to_string(),
+                port: 443,
+            }
+        );
+        assert_eq!(path, "/nar/abc.nar.xz");
+
+        let (v6, _) = parse_https_origin_and_path("https://[::1]:8443/nar/x").unwrap();
+        assert_eq!(
+            v6,
+            HttpsOrigin {
+                host: "::1".to_string(),
+                port: 8443,
+            }
+        );
+
+        assert!(parse_https_origin_and_path("https://good@evil.example/nar").is_err());
+        assert!(parse_https_origin_and_path("https://evil.example?foo/bar").is_err());
+        assert!(parse_https_origin_and_path("https://[::1]junk/nar").is_err());
+        assert!(parse_https_origin_and_path("https://evil.example/nar\r\nX: 1").is_err());
+        assert!(parse_https_origin_and_path("https://evil.example/nar#frag").is_err());
     }
 }

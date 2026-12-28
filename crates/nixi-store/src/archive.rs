@@ -1,6 +1,7 @@
 //! Hardened streaming `.tar.gz` archive extraction (`specs/01-security-and-invariants.md` §3).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -15,6 +16,8 @@ use tar::{Archive, EntryType};
 pub const DEFAULT_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Default maximum entry count per bootstrap archive: 500,000 (`specs/01` §3.5).
 pub const DEFAULT_MAX_ENTRIES: usize = 500_000;
+/// Maximum symlink expansions allowed when verifying symlink chains against `staging_root`.
+const MAX_SYMLINK_HOPS: usize = 40;
 
 /// Streaming decompression and entry-count limits enforced during extraction.
 #[derive(Debug, Clone, Copy)]
@@ -197,8 +200,8 @@ fn ensure_no_symlink_ancestors(root: &Path, rel: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Lexically resolves `target` relative to `entry_rel`'s parent and verifies it stays inside the root.
-fn validate_link_target(entry_rel: &Path, target: &Path, is_hardlink: bool) -> Result<()> {
+/// Validates raw link target bytes against NUL bytes, absolute paths, and Windows drive prefixes.
+fn validate_link_target_syntax(target: &Path) -> Result<()> {
     let target_bytes = std::os::unix::ffi::OsStrExt::as_bytes(target.as_os_str());
     if target_bytes.contains(&0) {
         return Err(NixiError::security("archive link target contains NUL byte"));
@@ -215,6 +218,12 @@ fn validate_link_target(entry_rel: &Path, target: &Path, is_hardlink: bool) -> R
             target.display()
         )));
     }
+    Ok(())
+}
+
+/// Lexically resolves `target` relative to `entry_rel`'s parent and verifies it stays inside the root.
+fn validate_link_target(entry_rel: &Path, target: &Path, is_hardlink: bool) -> Result<()> {
+    validate_link_target_syntax(target)?;
 
     let mut depth: isize = if is_hardlink {
         0
@@ -246,6 +255,143 @@ fn validate_link_target(entry_rel: &Path, target: &Path, is_hardlink: bool) -> R
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+enum PendingComponent {
+    Normal(OsString),
+    ParentDir,
+}
+
+/// Resolves a symlink target into owned pending path components, rejecting absolute/prefixed paths.
+fn parse_symlink_target_components(origin: &Path, target: &Path) -> Result<Vec<PendingComponent>> {
+    validate_link_target_syntax(target)?;
+    let mut parts = Vec::new();
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => parts.push(PendingComponent::Normal(part.to_os_string())),
+            Component::ParentDir => parts.push(PendingComponent::ParentDir),
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(NixiError::security(format!(
+                    "archive symlink chain resolves to absolute target: '{}' -> '{}'",
+                    origin.display(),
+                    target.display()
+                )));
+            }
+        }
+    }
+    Ok(parts)
+}
+
+/// Verifies that a single recorded symlink resolves within `staging_root` without escaping or looping.
+///
+/// Walks path components left-to-right against a virtual stack anchored at `staging_root` rather
+/// than relying on `fs::canonicalize`, so dangling targets that traverse through symlinks (for
+/// example `a/b -> ..` followed by `escape -> a/b/../missing`) are still caught.
+fn verify_single_symlink_chain(
+    staging_root: &Path,
+    origin: &Path,
+    skipped_symlinks: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<()> {
+    let mut stack: Vec<OsString> = Vec::new();
+    let mut pending: VecDeque<PendingComponent> = VecDeque::new();
+    for comp in origin.components() {
+        match comp {
+            Component::Normal(part) => {
+                pending.push_back(PendingComponent::Normal(part.to_os_string()));
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(NixiError::security(format!(
+                    "invalid recorded symlink path: '{}'",
+                    origin.display()
+                )));
+            }
+        }
+    }
+
+    let mut hops: usize = 0;
+    while let Some(comp) = pending.pop_front() {
+        match comp {
+            PendingComponent::ParentDir => {
+                if stack.pop().is_none() {
+                    return Err(NixiError::security(format!(
+                        "archive symlink chain escapes extraction root: '{}'",
+                        origin.display()
+                    )));
+                }
+            }
+            PendingComponent::Normal(part) => {
+                stack.push(part);
+
+                let mut candidate = staging_root.to_path_buf();
+                let mut rel_candidate = PathBuf::new();
+                for s in &stack {
+                    candidate.push(s);
+                    rel_candidate.push(s);
+                }
+
+                let link_target = match fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        let target = fs::read_link(&candidate).map_err(|e| {
+                            NixiError::general(format!(
+                                "failed to read symlink '{}'",
+                                candidate.display()
+                            ))
+                            .with_detail(e.to_string())
+                        })?;
+                        Some(target)
+                    }
+                    Ok(_) => None,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        skipped_symlinks.get(&rel_candidate).cloned()
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotADirectory => None,
+                    Err(e) => {
+                        return Err(NixiError::general(format!(
+                            "failed to inspect symlink target '{}'",
+                            candidate.display()
+                        ))
+                        .with_detail(e.to_string()));
+                    }
+                };
+
+                if let Some(target) = link_target {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(NixiError::security(format!(
+                            "archive symlink chain exceeds maximum depth ({MAX_SYMLINK_HOPS}): '{}'",
+                            origin.display()
+                        )));
+                    }
+                    // Symlink targets resolve relative to the symlink's parent directory.
+                    stack.pop();
+                    let target_parts = parse_symlink_target_components(origin, &target)?;
+                    for part in target_parts.into_iter().rev() {
+                        pending.push_front(part);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Verifies all extracted (and skipped) symlinks after extraction completes so reverse-order
+/// chains, dangling escapes, and symlink cycles are rejected regardless of tar entry order.
+fn verify_symlink_chains(
+    staging_root: &Path,
+    extracted_symlinks: &BTreeSet<PathBuf>,
+    skipped_symlinks: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<()> {
+    for rel_path in extracted_symlinks {
+        verify_single_symlink_chain(staging_root, rel_path, skipped_symlinks)?;
+    }
+    for rel_path in skipped_symlinks.keys() {
+        verify_single_symlink_chain(staging_root, rel_path, skipped_symlinks)?;
     }
     Ok(())
 }
@@ -290,6 +436,8 @@ pub fn extract_tar_gz_hardened_filtered<R: Read>(
 
     let mut entry_count: usize = 0;
     let mut deferred_dir_modes: Vec<(PathBuf, u32)> = Vec::new();
+    let mut extracted_symlinks: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut skipped_symlinks: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
 
     let entries = archive.entries().map_err(|e| {
         NixiError::security("failed to read archive entries").with_detail(e.to_string())
@@ -360,6 +508,7 @@ pub fn extract_tar_gz_hardened_filtered<R: Read>(
                         .ok_or_else(|| NixiError::security("symlink entry missing target"))?
                         .into_owned();
                     validate_link_target(&rel_path, &target, false)?;
+                    skipped_symlinks.insert(rel_path, target);
                 }
                 EntryType::Link => {
                     let target = entry
@@ -461,6 +610,7 @@ pub fn extract_tar_gz_hardened_filtered<R: Read>(
                     NixiError::general(format!("failed to create symlink '{}'", dest.display()))
                         .with_detail(e.to_string())
                 })?;
+                extracted_symlinks.insert(rel_path);
             }
             EntryType::Link => {
                 let target = entry
@@ -505,6 +655,10 @@ pub fn extract_tar_gz_hardened_filtered<R: Read>(
             }
         }
     }
+
+    // Verify all symlink chains before applying final directory modes so staged dirs remain
+    // traversable (0700) during `symlink_metadata`/`read_link` inspection.
+    verify_symlink_chains(staging_root, &extracted_symlinks, &skipped_symlinks)?;
 
     // Apply directory permissions bottom-up (deepest first) so 0555 dirs never block child extraction.
     deferred_dir_modes.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
@@ -909,5 +1063,157 @@ mod tests {
             let expected_mode = raw_modes[i % raw_modes.len()] & 0o0777;
             assert_eq!(actual_mode, expected_mode);
         }
+    }
+
+    #[test]
+    fn rejects_forward_order_symlink_chain_escape() {
+        // Basic two-hop chain: `a/b -> ..` then `escape -> a/b/..`
+        let chain = build_tar_gz(|b| {
+            let mut s1 = Header::new_gnu();
+            s1.set_entry_type(EntryType::Symlink);
+            s1.set_size(0);
+            b.append_link(&mut s1, "a/b", "..").unwrap();
+
+            let mut s2 = Header::new_gnu();
+            s2.set_entry_type(EntryType::Symlink);
+            s2.set_size(0);
+            b.append_link(&mut s2, "escape", "a/b/..").unwrap();
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let err =
+            extract_tar_gz_hardened(&chain[..], tmp.path(), ExtractLimits::default()).unwrap_err();
+        assert_eq!(err.exit_code(), exit_code::SECURITY);
+
+        // Bundle-style store path chain: `<store>/a/b -> ../..` then `<store>/escape -> a/b/../canary.txt`
+        let store_chain = build_tar_gz(|b| {
+            let mut s1 = Header::new_gnu();
+            s1.set_entry_type(EntryType::Symlink);
+            s1.set_size(0);
+            b.append_link(&mut s1, "store-pkg/a/b", "../..").unwrap();
+
+            let mut s2 = Header::new_gnu();
+            s2.set_entry_type(EntryType::Symlink);
+            s2.set_size(0);
+            b.append_link(&mut s2, "store-pkg/escape", "a/b/../canary.txt")
+                .unwrap();
+        });
+        let tmp2 = tempfile::tempdir().unwrap();
+        let err2 = extract_tar_gz_hardened(&store_chain[..], tmp2.path(), ExtractLimits::default())
+            .unwrap_err();
+        assert_eq!(err2.exit_code(), exit_code::SECURITY);
+    }
+
+    #[test]
+    fn rejects_reverse_order_symlink_chain_escape() {
+        let reverse_chain = build_tar_gz(|b| {
+            let mut s1 = Header::new_gnu();
+            s1.set_entry_type(EntryType::Symlink);
+            s1.set_size(0);
+            b.append_link(&mut s1, "escape", "a/b/..").unwrap();
+
+            let mut s2 = Header::new_gnu();
+            s2.set_entry_type(EntryType::Symlink);
+            s2.set_size(0);
+            b.append_link(&mut s2, "a/b", "..").unwrap();
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let err = extract_tar_gz_hardened(&reverse_chain[..], tmp.path(), ExtractLimits::default())
+            .unwrap_err();
+        assert_eq!(err.exit_code(), exit_code::SECURITY);
+    }
+
+    #[test]
+    fn rejects_chained_symlink_to_nonexistent_external_target() {
+        let dangling_escape = build_tar_gz(|b| {
+            let mut s1 = Header::new_gnu();
+            s1.set_entry_type(EntryType::Symlink);
+            s1.set_size(0);
+            b.append_link(&mut s1, "a/b", "..").unwrap();
+
+            let mut s2 = Header::new_gnu();
+            s2.set_entry_type(EntryType::Symlink);
+            s2.set_size(0);
+            b.append_link(&mut s2, "escape", "a/b/../missing").unwrap();
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let err =
+            extract_tar_gz_hardened(&dangling_escape[..], tmp.path(), ExtractLimits::default())
+                .unwrap_err();
+        assert_eq!(err.exit_code(), exit_code::SECURITY);
+    }
+
+    #[test]
+    fn rejects_symlink_loops() {
+        let mutual_loop = build_tar_gz(|b| {
+            let mut s1 = Header::new_gnu();
+            s1.set_entry_type(EntryType::Symlink);
+            s1.set_size(0);
+            b.append_link(&mut s1, "x", "y").unwrap();
+
+            let mut s2 = Header::new_gnu();
+            s2.set_entry_type(EntryType::Symlink);
+            s2.set_size(0);
+            b.append_link(&mut s2, "y", "x").unwrap();
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let err = extract_tar_gz_hardened(&mutual_loop[..], tmp.path(), ExtractLimits::default())
+            .unwrap_err();
+        assert_eq!(err.exit_code(), exit_code::SECURITY);
+
+        let self_loop = build_tar_gz(|b| {
+            let mut s = Header::new_gnu();
+            s.set_entry_type(EntryType::Symlink);
+            s.set_size(0);
+            b.append_link(&mut s, "dir/loop", "../dir/loop").unwrap();
+        });
+        let tmp2 = tempfile::tempdir().unwrap();
+        let err2 = extract_tar_gz_hardened(&self_loop[..], tmp2.path(), ExtractLimits::default())
+            .unwrap_err();
+        assert_eq!(err2.exit_code(), exit_code::SECURITY);
+    }
+
+    #[test]
+    fn allows_valid_internal_multi_hop_relative_symlinks() {
+        let valid_chain = build_tar_gz(|b| {
+            let mut d = Header::new_gnu();
+            d.set_entry_type(EntryType::Directory);
+            d.set_size(0);
+            d.set_mode(0o555);
+            b.append_data(&mut d, "pkg", &[][..]).unwrap();
+
+            let mut f = Header::new_gnu();
+            f.set_size(2);
+            f.set_mode(0o644);
+            b.append_data(&mut f, "pkg/lib/real.txt", &b"ok"[..])
+                .unwrap();
+
+            // Multi-hop internal chain: pkg/bin/tool -> ../share/link -> ../lib/real.txt
+            let mut s1 = Header::new_gnu();
+            s1.set_entry_type(EntryType::Symlink);
+            s1.set_size(0);
+            b.append_link(&mut s1, "pkg/bin/tool", "../share/link")
+                .unwrap();
+
+            let mut s2 = Header::new_gnu();
+            s2.set_entry_type(EntryType::Symlink);
+            s2.set_size(0);
+            b.append_link(&mut s2, "pkg/share/link", "../lib/real.txt")
+                .unwrap();
+
+            // Valid dangling symlink that remains strictly inside the extraction root.
+            let mut s3 = Header::new_gnu();
+            s3.set_entry_type(EntryType::Symlink);
+            s3.set_size(0);
+            b.append_link(&mut s3, "pkg/bin/dangling", "../lib/not-yet-created")
+                .unwrap();
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let count = extract_tar_gz_hardened(&valid_chain[..], tmp.path(), ExtractLimits::default())
+            .unwrap();
+        assert_eq!(count, 5);
+        assert_eq!(fs::read(tmp.path().join("pkg/bin/tool")).unwrap(), b"ok");
+        // Restore writable mode so tempdir cleanup succeeds.
+        fs::set_permissions(tmp.path().join("pkg"), fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

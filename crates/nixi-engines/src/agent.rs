@@ -42,14 +42,31 @@ pub struct AgentServer {
 }
 
 impl AgentServer {
-    /// Starts an authenticated `nixi-agent` bound to `bind_addr` (e.g. `127.0.0.1:0`).
+    /// Starts an authenticated `nixi-agent` bound to a loopback `bind_addr` (e.g. `127.0.0.1:0`
+    /// or `[::1]:0`).
     pub fn start(bind_addr: &str, token: [u8; 32]) -> Result<Self> {
-        let listener = TcpListener::bind(bind_addr).map_err(|e| {
+        let parsed_addr: SocketAddr = bind_addr.parse().map_err(|e| {
+            NixiError::security(format!(
+                "nixi-agent bind address '{bind_addr}' must be a valid loopback socket address: {e}"
+            ))
+        })?;
+        if !parsed_addr.ip().is_loopback() {
+            return Err(NixiError::security(format!(
+                "nixi-agent refuses to bind non-loopback address '{bind_addr}'"
+            )));
+        }
+
+        let listener = TcpListener::bind(parsed_addr).map_err(|e| {
             NixiError::general(format!("failed to bind nixi-agent on '{bind_addr}': {e}"))
         })?;
         let addr = listener
             .local_addr()
             .map_err(|e| NixiError::general(format!("failed to query nixi-agent addr: {e}")))?;
+        if !addr.ip().is_loopback() {
+            return Err(NixiError::security(format!(
+                "nixi-agent bound non-loopback address '{addr}'"
+            )));
+        }
 
         let state = Arc::new(AgentState {
             token,
@@ -368,5 +385,42 @@ mod tests {
         assert_eq!(out.exit_code, 0);
         assert_eq!(out.stdout, b"hello-via-agent\n");
         assert_eq!(server.active_streams(), 0);
+    }
+
+    #[test]
+    fn rejects_non_loopback_bind_addresses_and_allows_loopback() {
+        let token = [0x42u8; 32];
+
+        for bad_addr in [
+            "0.0.0.0:0",
+            "[::]:0",
+            "192.0.2.1:0",
+            "localhost:0",
+            "not-an-addr",
+        ] {
+            let err = match AgentServer::start(bad_addr, token) {
+                Ok(_) => panic!("expected security error for '{bad_addr}'"),
+                Err(e) => e,
+            };
+            assert_eq!(
+                err.exit_code(),
+                nixi_core::exit_code::SECURITY,
+                "expected SECURITY exit code for '{bad_addr}', got: {err}"
+            );
+        }
+
+        let server_v4 = AgentServer::start("127.0.0.1:0", token).unwrap();
+        assert!(server_v4.addr().ip().is_loopback());
+
+        // IPv6 loopback must be allowed by policy; if the test host disables IPv6 at the kernel
+        // level, TcpListener::bind returns a GENERAL error rather than a SECURITY error.
+        match AgentServer::start("[::1]:0", token) {
+            Ok(server_v6) => assert!(server_v6.addr().ip().is_loopback()),
+            Err(err) => assert_ne!(
+                err.exit_code(),
+                nixi_core::exit_code::SECURITY,
+                "IPv6 loopback must not be rejected with a security error: {err}"
+            ),
+        }
     }
 }

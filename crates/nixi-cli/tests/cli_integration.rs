@@ -640,6 +640,77 @@ fn init_rejects_relative_xdg_bin_home_and_supports_force_replace() {
 }
 
 #[test]
+fn init_validates_xdg_bin_home_and_quotes_shell_rc_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let nixi_home = dir.path().join("nixi-home");
+    fs::create_dir_all(home.join(".config/fish")).unwrap();
+
+    // Invalid control chars and colons fail fast with USAGE (exit 2).
+    for bad in [
+        format!("{}/bin:evil", dir.path().display()),
+        format!("{}/bin\nevil", dir.path().display()),
+        format!("{}/bin\revil", dir.path().display()),
+    ] {
+        let out = Command::new(NIXI_BIN)
+            .arg("init")
+            .env("HOME", &home)
+            .env("NIXI_HOME", &nixi_home)
+            .env("XDG_BIN_HOME", &bad)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(exit_code::USAGE as i32),
+            "expected USAGE for XDG_BIN_HOME={bad:?}"
+        );
+    }
+
+    // Shell metacharacters are allowed in Unix paths and must remain inert when sourced.
+    let inert_shim_dir = dir.path().join("bin'_$(printf NIXI_RC_MARKER)");
+    let init = Command::new(NIXI_BIN)
+        .arg("init")
+        .env("HOME", &home)
+        .env("NIXI_HOME", &nixi_home)
+        .env("XDG_BIN_HOME", &inert_shim_dir)
+        .env("SHELL", "/bin/bash")
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(
+        init.status.success(),
+        "nixi init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let sourced = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "PATH=\"/usr/bin:/bin\"; . \"$1\"; printf \"%s\" \"$PATH\"",
+            "_",
+        ])
+        .arg(home.join(".profile"))
+        .output()
+        .unwrap();
+    assert!(
+        sourced.status.success(),
+        "sourcing .profile failed: {}",
+        String::from_utf8_lossy(&sourced.stderr)
+    );
+    let sourced_path = String::from_utf8(sourced.stdout).unwrap();
+    assert_eq!(
+        sourced_path,
+        format!("{}:/usr/bin:/bin", inert_shim_dir.display())
+    );
+
+    let fish_conf = fs::read_to_string(home.join(".config/fish/conf.d/nixi.fish")).unwrap();
+    assert!(
+        fish_conf.contains("bin\\'_$(printf NIXI_RC_MARKER)"),
+        "expected escaped single quote in nixi.fish: {fish_conf}"
+    );
+}
+
+#[test]
 fn doctor_json_and_tmp_noexec_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
     let nixi_home = dir.path().join("nixi-home");
@@ -1698,4 +1769,153 @@ fn doctor_and_gc_avoid_full_store_walks_on_populated_store() {
             && gc_parsed_out.contains("\"reclaimed_paths\": 2"),
         "stdout: {gc_parsed_out}"
     );
+}
+
+#[test]
+fn internal_agent_cli_rejects_argv_token_non_loopback_bind_and_hides_token_from_cmdline() {
+    use std::io::{BufRead, BufReader};
+    use std::net::SocketAddr;
+    use std::os::unix::fs::PermissionsExt;
+
+    use nixi_core::agent_proto::AgentExecRequest;
+    use nixi_core::internal::INTERNAL_AGENT_ARG;
+    use nixi_core::nixbase32::hex_decode;
+    use nixi_engines::agent::AgentClient;
+
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let token_hex = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+    let token_bytes: [u8; 32] = hex_decode(token_hex).unwrap().try_into().unwrap();
+
+    // 1. Passing token in argv[3] must fail with USAGE and print nothing on stdout.
+    let argv_out = Command::new(NIXI_BIN)
+        .args([INTERNAL_AGENT_ARG, "127.0.0.1:0", token_hex])
+        .output()
+        .unwrap();
+    assert_eq!(argv_out.status.code(), Some(exit_code::USAGE as i32));
+    assert!(argv_out.stdout.is_empty());
+
+    // 2. Non-loopback bind 0.0.0.0:0 with token via stdin must fail with SECURITY.
+    let mut bad_bind = Command::new(NIXI_BIN)
+        .args([INTERNAL_AGENT_ARG, "0.0.0.0:0"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    bad_bind
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{token_hex}\n").as_bytes())
+        .unwrap();
+    let bad_bind_out = bad_bind.wait_with_output().unwrap();
+    assert_eq!(
+        bad_bind_out.status.code(),
+        Some(exit_code::SECURITY as i32),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_bind_out.stderr)
+    );
+    assert!(bad_bind_out.stdout.is_empty());
+
+    // 3. Loopback bind with token via stdin: /proc/<pid>/cmdline must not contain token,
+    // and AgentClient::exec must authenticate and execute a command.
+    let mut agent = ChildGuard(
+        Command::new(NIXI_BIN)
+            .args([INTERNAL_AGENT_ARG, "127.0.0.1:0"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    agent
+        .0
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{token_hex}\n").as_bytes())
+        .unwrap();
+    let mut stdout_reader = BufReader::new(agent.0.stdout.take().unwrap());
+    let mut addr_line = String::new();
+    stdout_reader.read_line(&mut addr_line).unwrap();
+    let addr: SocketAddr = addr_line.trim().parse().unwrap();
+    assert!(addr.ip().is_loopback());
+
+    let cmdline = fs::read(format!("/proc/{}/cmdline", agent.0.id())).unwrap();
+    let cmdline_str = String::from_utf8_lossy(&cmdline);
+    assert!(
+        !cmdline_str.contains(token_hex),
+        "agent token leaked into /proc/<pid>/cmdline: {cmdline_str:?}"
+    );
+
+    let exec_out = AgentClient::exec(
+        addr,
+        token_bytes,
+        AgentExecRequest {
+            argv: vec!["/bin/echo".to_string(), "agent-ok".to_string()],
+            cwd: String::new(),
+            env: Vec::new(),
+            is_tty: false,
+            cols: 80,
+            rows: 24,
+        },
+        b"",
+    )
+    .unwrap();
+    assert_eq!(exec_out.exit_code, 0);
+    assert_eq!(exec_out.stdout, b"agent-ok\n");
+    drop(agent);
+
+    // 4. Loopback bind with 0600 --token-file works and hides token from /proc/<pid>/cmdline.
+    let tmp = tempfile::tempdir().unwrap();
+    let tok_file = tmp.path().join("agent.token");
+    fs::write(&tok_file, format!("{token_hex}\n")).unwrap();
+    fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut file_agent = ChildGuard(
+        Command::new(NIXI_BIN)
+            .args([
+                INTERNAL_AGENT_ARG,
+                "127.0.0.1:0",
+                "--token-file",
+                tok_file.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut file_stdout = BufReader::new(file_agent.0.stdout.take().unwrap());
+    let mut file_addr_line = String::new();
+    file_stdout.read_line(&mut file_addr_line).unwrap();
+    let file_addr: SocketAddr = file_addr_line.trim().parse().unwrap();
+    assert!(file_addr.ip().is_loopback());
+
+    let file_cmdline = fs::read(format!("/proc/{}/cmdline", file_agent.0.id())).unwrap();
+    assert!(!String::from_utf8_lossy(&file_cmdline).contains(token_hex));
+
+    let file_exec = AgentClient::exec(
+        file_addr,
+        token_bytes,
+        AgentExecRequest {
+            argv: vec!["/bin/echo".to_string(), "token-file-ok".to_string()],
+            cwd: String::new(),
+            env: Vec::new(),
+            is_tty: false,
+            cols: 80,
+            rows: 24,
+        },
+        b"",
+    )
+    .unwrap();
+    assert_eq!(file_exec.exit_code, 0);
+    assert_eq!(file_exec.stdout, b"token-file-ok\n");
 }
