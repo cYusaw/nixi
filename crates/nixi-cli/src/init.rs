@@ -3,6 +3,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -23,26 +24,53 @@ const FENCE_END: &str = "# <<< nixi init <<<";
 
 /// Resolves the host `PATH` shim directory (`$XDG_BIN_HOME` or `~/.local/bin`).
 ///
-/// Fails with exit code `2` (usage) if `XDG_BIN_HOME` is non-empty and relative,
-/// matching `NIXI_HOME` path validation rather than silently ignoring user input.
+/// Fails with exit code `2` (usage) if the resolved directory is relative or contains
+/// NUL bytes, newlines (`\n`/`\r`), colons (`:`), or non-UTF-8 bytes, matching
+/// `NIXI_HOME` path validation rather than silently ignoring user input.
 pub fn resolve_shim_dir(cfg: &EnvConfig, xdg_bin_home: Option<&OsString>) -> Result<PathBuf> {
     if let Some(xdg) = xdg_bin_home
         && !xdg.is_empty()
     {
         let p = PathBuf::from(xdg);
-        if !p.is_absolute() {
-            return Err(NixiError::usage(format!(
-                "XDG_BIN_HOME must be an absolute path (got '{}')",
-                p.display()
-            )));
-        }
+        validate_shim_dir(&p, "XDG_BIN_HOME")?;
         return Ok(p);
     }
     let home = cfg.home_dir.as_ref().ok_or_else(|| {
         NixiError::general("HOME is not set; cannot determine ~/.local/bin shim directory")
             .with_tip("set HOME or XDG_BIN_HOME")
     })?;
-    Ok(home.join(".local").join("bin"))
+    let p = home.join(".local").join("bin");
+    validate_shim_dir(&p, "HOME")?;
+    Ok(p)
+}
+
+fn validate_shim_dir(path: &Path, source: &str) -> Result<()> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err(NixiError::usage(format!(
+            "{source} must not contain NUL bytes"
+        )));
+    }
+    if bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+        return Err(NixiError::usage(format!(
+            "{source} must not contain newline characters"
+        )));
+    }
+    if bytes.contains(&b':') {
+        return Err(NixiError::usage(format!(
+            "{source} must not contain ':' (conflicts with PATH separator)"
+        )));
+    }
+    if path.to_str().is_none() {
+        return Err(NixiError::usage(format!("{source} must be valid UTF-8")));
+    }
+    if !path.is_absolute() {
+        return Err(NixiError::usage(format!(
+            "{source} must be an absolute path (got '{}')",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Runs `nixi init`:
@@ -296,8 +324,8 @@ pub fn ensure_path_in_shell_configs(
     if fish_dir.is_dir() || is_fish_shell {
         let fish_conf = fish_dir.join("conf.d").join("nixi.fish");
         let content = format!(
-            "# Managed by nixi init\nfish_add_path --prepend '{}'\n",
-            shim_dir.display()
+            "# Managed by nixi init\nfish_add_path --prepend {}\n",
+            fish_single_quote(&shim_dir.to_string_lossy())
         );
         atomic_write_file(&fish_conf, content.as_bytes(), 0o644, true).map_err(|e| {
             NixiError::general(format!("failed to write '{}'", fish_conf.display()))
@@ -378,10 +406,38 @@ fn remove_path_from_shell_configs(home: &Path, diag: &mut Diag<'_>) -> Result<()
     Ok(())
 }
 
+fn posix_single_quote(s: &str) -> String {
+    let mut quoted = String::with_capacity(s.len() + 2);
+    quoted.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(ch);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+fn fish_single_quote(s: &str) -> String {
+    let mut quoted = String::with_capacity(s.len() + 2);
+    quoted.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '\'' => quoted.push_str("\\'"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
 fn render_fenced_block(shim_dir: &Path) -> String {
     format!(
-        "{FENCE_START}\nexport PATH=\"{}:$PATH\"\n{FENCE_END}\n",
-        shim_dir.display()
+        "{FENCE_START}\nexport PATH={}:\"$PATH\"\n{FENCE_END}\n",
+        posix_single_quote(&shim_dir.to_string_lossy())
     )
 }
 
@@ -487,6 +543,90 @@ mod tests {
         assert_eq!(
             resolve_shim_dir(&cfg, Some(&abs)).unwrap(),
             PathBuf::from("/opt/custom/bin")
+        );
+    }
+
+    #[test]
+    fn resolve_shim_dir_rejects_control_chars_colons_and_non_utf8() {
+        let cfg = EnvConfig {
+            nixi_home: PathBuf::from("/tmp/nixi"),
+            nixi_home_explicit: true,
+            engine_override: None,
+            debug: nixi_core::env::DebugLevel::Quiet,
+            home_dir: Some(PathBuf::from("/home/alice")),
+        };
+
+        let bad_inputs: &[&[u8]] = &[
+            b"/tmp/bin\nevil",
+            b"/tmp/bin\revil",
+            b"/tmp/a:b",
+            b"/tmp/bin\0evil",
+            b"/tmp/bin\xffinvalid",
+        ];
+
+        for raw in bad_inputs {
+            let xdg = OsString::from(std::ffi::OsStr::from_bytes(raw));
+            let err = resolve_shim_dir(&cfg, Some(&xdg)).unwrap_err();
+            assert_eq!(err.exit_code(), nixi_core::exit_code::USAGE, "xdg: {raw:?}");
+
+            let bad_home_cfg = EnvConfig {
+                home_dir: Some(PathBuf::from(std::ffi::OsStr::from_bytes(raw))),
+                ..cfg.clone()
+            };
+            let home_err = resolve_shim_dir(&bad_home_cfg, None).unwrap_err();
+            assert_eq!(
+                home_err.exit_code(),
+                nixi_core::exit_code::USAGE,
+                "home: {raw:?}"
+            );
+        }
+
+        // Spaces and shell metacharacters remain valid Unix directory names once quoted.
+        let special = OsString::from("/tmp/my bin'$(id)`uname`\"\\");
+        assert_eq!(
+            resolve_shim_dir(&cfg, Some(&special)).unwrap(),
+            PathBuf::from("/tmp/my bin'$(id)`uname`\"\\")
+        );
+    }
+
+    #[test]
+    fn render_fenced_block_posix_single_quotes_metacharacters() {
+        let special = Path::new("/tmp/bin'_$(printf MARKER)_`id`_\"q\"_\\slash");
+        let block = render_fenced_block(special);
+        assert_eq!(
+            block,
+            format!(
+                "{FENCE_START}\nexport PATH='/tmp/bin'\\''_$(printf MARKER)_`id`_\"q\"_\\slash':\"$PATH\"\n{FENCE_END}\n"
+            )
+        );
+
+        // Upsert and strip remain idempotent with special characters.
+        let orig = "# existing profile\n";
+        let once = upsert_fenced_block(orig, &block);
+        let twice = upsert_fenced_block(&once, &block);
+        assert_eq!(once, twice);
+        assert_eq!(strip_fenced_block(&once).unwrap(), orig);
+    }
+
+    #[test]
+    fn ensure_path_in_shell_configs_escapes_fish_and_posix_quotes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join(".config/fish")).unwrap();
+        let shim_dir = Path::new("/tmp/bin'\\_$(printf NIXI_RC_MARKER)");
+
+        ensure_path_in_shell_configs(home, shim_dir, Some("/bin/bash")).unwrap();
+
+        let fish_content = fs::read_to_string(home.join(".config/fish/conf.d/nixi.fish")).unwrap();
+        assert_eq!(
+            fish_content,
+            "# Managed by nixi init\nfish_add_path --prepend '/tmp/bin\\'\\\\_$(printf NIXI_RC_MARKER)'\n"
+        );
+
+        let profile_content = fs::read_to_string(home.join(".profile")).unwrap();
+        assert!(
+            profile_content
+                .contains("export PATH='/tmp/bin'\\''\\_$(printf NIXI_RC_MARKER)':\"$PATH\"\n")
         );
     }
 }
