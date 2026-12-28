@@ -11,13 +11,16 @@ pub mod parallel;
 pub mod payload;
 
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{Ordering, compiler_fence};
 
 use nixi_core::diag::{Diag, writeln_pipe_safe};
 use nixi_core::env::{DebugLevel, EnvConfig};
+use nixi_core::error::{NixiError, Result};
 use nixi_core::exit_code;
 use nixi_core::internal::{INTERNAL_EXEC_DIRECT_ARG, INTERNAL_PROBE_NS_ARG};
-use nixi_core::nixbase32::hex_encode;
+use nixi_core::nixbase32::{hex_decode, hex_encode};
 use nixi_core::paths::NixiPaths;
 use nixi_engines::agent::AgentServer;
 use nixi_engines::bundle_launch::exec_standalone_bundle;
@@ -26,6 +29,7 @@ use nixi_engines::ladder::{
     try_nested_short_circuit_with_env,
 };
 use nixi_engines::linux_ns::run_internal_probe;
+use nixi_platform::fs::open_private_regular_file;
 use nixi_platform::network::resolve_ca_bundle;
 use nixi_platform::process::run_supervised_child;
 use nixi_platform::signals;
@@ -158,18 +162,19 @@ fn dispatch_action(action: Action, stdout: &mut dyn Write, stderr: &mut dyn Writ
             }
         },
         Action::InternalAbiCheck => run_internal_abi_check(stderr),
-        Action::InternalAgent { bind_addr, token } => match AgentServer::start(&bind_addr, token) {
-            Ok(server) => {
-                let _ = writeln_pipe_safe(stdout, &server.addr().to_string());
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(3600));
-                }
-            }
-            Err(err) => {
-                let _ = writeln_pipe_safe(stderr, &err.format_for_stderr(DebugLevel::Quiet));
-                err.exit_code()
-            }
-        },
+        Action::InternalAgent {
+            bind_addr,
+            token_file,
+        } => {
+            let mut stdin = io::stdin().lock();
+            run_internal_agent(
+                &bind_addr,
+                token_file.as_deref(),
+                &mut stdin,
+                stdout,
+                stderr,
+            )
+        }
         Action::InternalBootstrap => {
             let cfg = match EnvConfig::from_process_env() {
                 Ok(c) => c,
@@ -573,4 +578,131 @@ fn run_internal_abi_check(stderr: &mut dyn Write) -> u8 {
         }
     }
     exit_code::OK
+}
+
+/// Hard upper bound on bytes read when loading the 64-hex `nixi-agent` authentication token.
+const MAX_AGENT_TOKEN_READ_BYTES: u64 = 1024;
+
+/// Safe RAII wrapper that overwrites secret byte buffers on drop (including early error returns).
+struct ZeroizingBytes(Vec<u8>);
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&mut self.0);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+fn load_agent_token(token_file: Option<&Path>, stdin: &mut dyn Read) -> Result<[u8; 32]> {
+    let mut raw = ZeroizingBytes(Vec::new());
+    let read_res = match token_file {
+        Some(path) => {
+            let file = open_private_regular_file(path)?;
+            BufReader::new(file.take(MAX_AGENT_TOKEN_READ_BYTES)).read_until(b'\n', &mut raw.0)
+        }
+        None => {
+            BufReader::new(stdin.take(MAX_AGENT_TOKEN_READ_BYTES)).read_until(b'\n', &mut raw.0)
+        }
+    };
+    read_res.map_err(|e| {
+        NixiError::security("failed to read auth token for internal agent")
+            .with_detail(e.to_string())
+    })?;
+
+    let line = std::str::from_utf8(&raw.0)
+        .map_err(|_| NixiError::security("invalid non-UTF-8 auth token for internal agent"))?
+        .trim();
+    if line.is_empty() {
+        return Err(NixiError::security(
+            "missing or empty auth token for internal agent",
+        ));
+    }
+
+    let decoded = ZeroizingBytes(
+        hex_decode(line)
+            .filter(|v| v.len() == 32)
+            .ok_or_else(|| NixiError::security("invalid 64-hex auth token for internal agent"))?,
+    );
+    let mut token = [0u8; 32];
+    token.copy_from_slice(&decoded.0);
+    Ok(token)
+}
+
+fn run_internal_agent(
+    bind_addr: &str,
+    token_file: Option<&Path>,
+    stdin: &mut dyn Read,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> u8 {
+    let token = match load_agent_token(token_file, stdin) {
+        Ok(t) => t,
+        Err(err) => {
+            let _ = writeln_pipe_safe(stderr, &err.format_for_stderr(DebugLevel::Quiet));
+            return err.exit_code();
+        }
+    };
+
+    match AgentServer::start(bind_addr, token) {
+        Ok(server) => {
+            let _ = writeln_pipe_safe(stdout, &server.addr().to_string());
+            let _ = stdout.flush();
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(3600));
+            }
+        }
+        Err(err) => {
+            let _ = writeln_pipe_safe(stderr, &err.format_for_stderr(DebugLevel::Quiet));
+            err.exit_code()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io::Cursor;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    const SAMPLE_HEX: &str = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899";
+
+    #[test]
+    fn load_agent_token_reads_stdin_and_rejects_empty_or_malformed() {
+        let mut ok_in = Cursor::new(format!("{SAMPLE_HEX}\nextra-ignored-line\n"));
+        let tok = load_agent_token(None, &mut ok_in).unwrap();
+        assert_eq!(hex_encode(&tok), SAMPLE_HEX);
+
+        for bad in ["", "   \n", "not-hex\n", "aabbcc\n"] {
+            let mut cur = Cursor::new(bad.as_bytes());
+            let err = load_agent_token(None, &mut cur).unwrap_err();
+            assert_eq!(err.exit_code(), exit_code::SECURITY, "input={bad:?}");
+        }
+    }
+
+    #[test]
+    fn load_agent_token_reads_private_file_and_rejects_unsafe_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tok_path = tmp.path().join("agent.token");
+        fs::write(&tok_path, format!("{SAMPLE_HEX}\n")).unwrap();
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut empty_stdin = Cursor::new(Vec::<u8>::new());
+        let tok = load_agent_token(Some(&tok_path), &mut empty_stdin).unwrap();
+        assert_eq!(hex_encode(&tok), SAMPLE_HEX);
+
+        // World-readable file must fail with SECURITY exit code.
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let perm_err = load_agent_token(Some(&tok_path), &mut empty_stdin).unwrap_err();
+        assert_eq!(perm_err.exit_code(), exit_code::SECURITY);
+
+        // Symlink to a 0600 file must fail with SECURITY exit code.
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let sym = tmp.path().join("agent-link.token");
+        symlink(&tok_path, &sym).unwrap();
+        let sym_err = load_agent_token(Some(&sym), &mut empty_stdin).unwrap_err();
+        assert_eq!(sym_err.exit_code(), exit_code::SECURITY);
+    }
 }

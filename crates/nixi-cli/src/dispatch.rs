@@ -9,7 +9,6 @@ use nixi_core::internal::{
     INTERNAL_PROBE_NS_ARG,
 };
 use nixi_core::nix_cmds::is_nix_command;
-use nixi_core::nixbase32::hex_decode;
 use nixi_core::winpath::strip_exe_suffix;
 
 /// Resolved top-level action for a `nixi` process invocation.
@@ -71,8 +70,11 @@ pub enum Action {
     InternalAbiCheck,
     /// Hidden internal post-swap payload bootstrap (`nixi update`).
     InternalBootstrap,
-    /// Hidden internal guest `nixi-agent` server (`--__nixi-internal-agent <addr> <token-hex>`).
-    InternalAgent { bind_addr: String, token: [u8; 32] },
+    /// Hidden internal guest `nixi-agent` server (`--__nixi-internal-agent <addr> [--token-file <path>]`).
+    InternalAgent {
+        bind_addr: String,
+        token_file: Option<PathBuf>,
+    },
 }
 
 /// Pure `argv` dispatcher (zero filesystem or env I/O) in exact `specs/09` §1 priority order.
@@ -150,16 +152,47 @@ pub fn parse_cli_args(argv: &[OsString]) -> Result<Action> {
             .and_then(|s| s.to_str())
             .ok_or_else(|| NixiError::usage("missing bind address for internal agent"))?
             .to_string();
-        let tok_hex = argv
-            .get(3)
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| NixiError::usage("missing auth token for internal agent"))?;
-        let tok_vec = hex_decode(tok_hex)
-            .filter(|v| v.len() == 32)
-            .ok_or_else(|| NixiError::security("invalid 64-hex auth token for internal agent"))?;
-        let mut token = [0u8; 32];
-        token.copy_from_slice(&tok_vec);
-        return Ok(Action::InternalAgent { bind_addr, token });
+        let mut token_file: Option<PathBuf> = None;
+        let extra = &argv[3..];
+        let mut idx = 0;
+        while idx < extra.len() {
+            let arg = &extra[idx];
+            if arg == "--token-file" {
+                if token_file.is_some() {
+                    return Err(NixiError::usage(
+                        "'--token-file' may only be specified once for internal agent",
+                    ));
+                }
+                let Some(val) = extra.get(idx + 1).filter(|v| !v.is_empty()) else {
+                    return Err(NixiError::usage(
+                        "'--token-file' requires a non-empty file path for internal agent",
+                    ));
+                };
+                token_file = Some(PathBuf::from(val));
+                idx += 2;
+            } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--token-file=")) {
+                if token_file.is_some() {
+                    return Err(NixiError::usage(
+                        "'--token-file' may only be specified once for internal agent",
+                    ));
+                }
+                if val.is_empty() {
+                    return Err(NixiError::usage(
+                        "'--token-file=' requires a non-empty file path for internal agent",
+                    ));
+                }
+                token_file = Some(PathBuf::from(val));
+                idx += 1;
+            } else {
+                return Err(NixiError::usage(
+                    "unexpected argument for internal agent; pass the auth token via stdin or '--token-file <path>'",
+                ));
+            }
+        }
+        return Ok(Action::InternalAgent {
+            bind_addr,
+            token_file,
+        });
     }
 
     if is_nix_command(arg1_str) {
@@ -544,5 +577,75 @@ mod tests {
 
         let err = parse_argv(&os(&["nixi", "bogus"])).unwrap_err();
         assert_eq!(err.exit_code(), exit_code::USAGE);
+    }
+
+    #[test]
+    fn internal_agent_rejects_argv_token_and_supports_stdin_or_token_file() {
+        assert_eq!(
+            parse_cli_args(&os(&["nixi", INTERNAL_AGENT_ARG, "127.0.0.1:0"])).unwrap(),
+            Action::InternalAgent {
+                bind_addr: "127.0.0.1:0".to_string(),
+                token_file: None,
+            }
+        );
+
+        assert_eq!(
+            parse_cli_args(&os(&[
+                "nixi",
+                INTERNAL_AGENT_ARG,
+                "127.0.0.1:0",
+                "--token-file",
+                "/run/user/1000/agent.token",
+            ]))
+            .unwrap(),
+            Action::InternalAgent {
+                bind_addr: "127.0.0.1:0".to_string(),
+                token_file: Some(PathBuf::from("/run/user/1000/agent.token")),
+            }
+        );
+
+        assert_eq!(
+            parse_cli_args(&os(&[
+                "nixi",
+                INTERNAL_AGENT_ARG,
+                "[::1]:0",
+                "--token-file=/tmp/agent.token",
+            ]))
+            .unwrap(),
+            Action::InternalAgent {
+                bind_addr: "[::1]:0".to_string(),
+                token_file: Some(PathBuf::from("/tmp/agent.token")),
+            }
+        );
+
+        // Passing a 64-hex token directly on argv[3] must be rejected.
+        let tok_err = parse_cli_args(&os(&[
+            "nixi",
+            INTERNAL_AGENT_ARG,
+            "127.0.0.1:0",
+            "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899",
+        ]))
+        .unwrap_err();
+        assert_eq!(tok_err.exit_code(), exit_code::USAGE);
+
+        // Missing bind address, missing/empty/duplicate --token-file, and extra args must fail.
+        for bad in [
+            vec!["nixi", INTERNAL_AGENT_ARG],
+            vec!["nixi", INTERNAL_AGENT_ARG, "127.0.0.1:0", "--token-file"],
+            vec!["nixi", INTERNAL_AGENT_ARG, "127.0.0.1:0", "--token-file="],
+            vec![
+                "nixi",
+                INTERNAL_AGENT_ARG,
+                "127.0.0.1:0",
+                "--token-file",
+                "/a",
+                "--token-file",
+                "/b",
+            ],
+            vec!["nixi", INTERNAL_AGENT_ARG, "127.0.0.1:0", "--bogus"],
+        ] {
+            let err = parse_cli_args(&os(&bad)).unwrap_err();
+            assert_eq!(err.exit_code(), exit_code::USAGE, "bad argv: {bad:?}");
+        }
     }
 }

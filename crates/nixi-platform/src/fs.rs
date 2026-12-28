@@ -113,6 +113,65 @@ pub fn verify_sticky_tmp_dir(tmp_path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
+/// Opens an existing regular file strictly owned by `geteuid()` with no group, world, or
+/// special permission bits (`mode & 0o7077 == 0`), verified via both `lstat` and `fstat`
+/// with `O_NOFOLLOW | O_NONBLOCK` to prevent symlink/FIFO/TOCTOU races.
+pub fn open_private_regular_file(path: &Path) -> Result<File> {
+    let lstat_meta = fs::symlink_metadata(path).map_err(|e| {
+        NixiError::security(format!("cannot inspect private file '{}'", path.display()))
+            .with_detail(e.to_string())
+    })?;
+    verify_private_regular_meta(path, &lstat_meta)?;
+
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            NixiError::security(format!("cannot open private file '{}'", path.display()))
+                .with_detail(e.to_string())
+        })?;
+
+    let fstat_meta = file.metadata().map_err(|e| {
+        NixiError::security(format!("cannot fstat private file '{}'", path.display()))
+            .with_detail(e.to_string())
+    })?;
+    verify_private_regular_meta(path, &fstat_meta)?;
+    if (fstat_meta.dev(), fstat_meta.ino()) != (lstat_meta.dev(), lstat_meta.ino()) {
+        return Err(NixiError::security(format!(
+            "private file '{}' changed while opening",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn verify_private_regular_meta(path: &Path, meta: &fs::Metadata) -> Result<()> {
+    if !meta.file_type().is_file() {
+        return Err(NixiError::security(format!(
+            "private file '{}' must be a regular file",
+            path.display()
+        )));
+    }
+    let euid = geteuid();
+    if meta.uid() != euid {
+        return Err(NixiError::security(format!(
+            "private file '{}' is owned by uid {} (expected uid {euid})",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    let mode = meta.mode() & 0o7777;
+    if (mode & 0o7077) != 0 {
+        return Err(NixiError::security(format!(
+            "private file '{}' has unsafe permissions {:04o} (expected 0600 or stricter)",
+            path.display(),
+            mode
+        )));
+    }
+    Ok(())
+}
+
 /// Returns the local hostname from `/proc/sys/kernel/hostname` (or `"localhost"` fallback).
 #[must_use]
 pub fn hostname() -> String {
@@ -478,5 +537,32 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![std::ffi::OsString::from("out.bin")]);
+    }
+
+    #[test]
+    fn open_private_regular_file_enforces_mode_and_regular_type() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let private_file = tmp.path().join("token");
+        fs::write(&private_file, b"secret").unwrap();
+        fs::set_permissions(&private_file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(open_private_regular_file(&private_file).is_ok());
+
+        // Group-readable and world-readable files must be rejected with security error.
+        for bad_mode in [0o640, 0o604, 0o644, 0o660] {
+            fs::set_permissions(&private_file, fs::Permissions::from_mode(bad_mode)).unwrap();
+            let err = open_private_regular_file(&private_file).unwrap_err();
+            assert_eq!(err.exit_code(), nixi_core::exit_code::SECURITY);
+        }
+
+        // Restore 0600 and verify symlinks and directories are rejected.
+        fs::set_permissions(&private_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let sym = tmp.path().join("token-link");
+        symlink(&private_file, &sym).unwrap();
+        let sym_err = open_private_regular_file(&sym).unwrap_err();
+        assert_eq!(sym_err.exit_code(), nixi_core::exit_code::SECURITY);
+
+        let dir_err = open_private_regular_file(tmp.path()).unwrap_err();
+        assert_eq!(dir_err.exit_code(), nixi_core::exit_code::SECURITY);
     }
 }
