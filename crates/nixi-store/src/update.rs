@@ -409,7 +409,7 @@ fn map_https_err(err: HttpsGetError) -> NixiError {
     }
 }
 
-fn decode_ed25519_sig(raw: &[u8]) -> Result<[u8; 64]> {
+pub(crate) fn decode_ed25519_sig(raw: &[u8]) -> Result<[u8; 64]> {
     if raw.len() == 64 {
         let mut out = [0u8; 64];
         out.copy_from_slice(raw);
