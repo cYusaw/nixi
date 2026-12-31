@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use nixi_core::nixbase32::base64_encode;
+use nixi_core::redact::{REDACTED, redact_url};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, ServerName};
@@ -32,6 +33,7 @@ pub const UPDATE_DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MAX_REDIRECT_HOPS: usize = 5;
 const MAX_TRAILER_BYTES: usize = 16 * 1024;
+const MAX_PROXY_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CA_CACHE_ENTRIES: usize = 64;
 const DEFAULT_MAX_IDLE_PER_ORIGIN: usize = 16;
 const DEFAULT_MAX_IDLE_TOTAL: usize = 64;
@@ -250,17 +252,67 @@ struct PoolReturn {
     key: PoolKey,
 }
 
+/// Underlying byte transport for an outbound target TLS connection: either a direct/plaintext
+/// `TcpStream` or a verified `rustls` TLS tunnel to an `https://` proxy.
+enum TransportStream {
+    Plain(TcpStream),
+    ProxyTls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl TransportStream {
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_read_timeout(dur),
+            Self::ProxyTls(s) => s.sock.set_read_timeout(dur),
+        }
+    }
+
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.set_write_timeout(dur),
+            Self::ProxyTls(s) => s.sock.set_write_timeout(dur),
+        }
+    }
+}
+
+impl Read for TransportStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::ProxyTls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for TransportStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::ProxyTls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::ProxyTls(s) => s.flush(),
+        }
+    }
+}
+
+type TlsStream = StreamOwned<ClientConnection, TransportStream>;
+
 enum HttpsBodyKind {
     ContentLength {
-        reader: BufReader<StreamOwned<ClientConnection, TcpStream>>,
+        reader: BufReader<TlsStream>,
         remaining: u64,
     },
     Chunked {
-        reader: BufReader<StreamOwned<ClientConnection, TcpStream>>,
+        reader: BufReader<TlsStream>,
         chunk_remaining: usize,
     },
     UntilEof {
-        reader: BufReader<StreamOwned<ClientConnection, TcpStream>>,
+        reader: BufReader<TlsStream>,
     },
     Done,
 }
@@ -413,6 +465,23 @@ impl Read for HttpsResponseStream {
     }
 }
 
+/// Returns `true` if `c` is an ASCII control/space byte (`<= 0x20` or `0x7F`), a non-ASCII
+/// control character, or Unicode whitespace that must never appear in an HTTP/1.1 request target
+/// or proxy authority.
+fn is_disallowed_url_char(c: char) -> bool {
+    c <= '\x20' || c == '\x7f' || c.is_control() || c.is_whitespace()
+}
+
+fn redact_proxy_url(proxy_url: &str) -> String {
+    if proxy_url.contains("://") {
+        redact_url(proxy_url)
+    } else if let Some((_, hostpart)) = proxy_url.rsplit_once('@') {
+        format!("{REDACTED}@{hostpart}")
+    } else {
+        proxy_url.to_string()
+    }
+}
+
 /// Canonical `https://` origin (ASCII-lowercased host and port, defaulting to 443).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpsOrigin {
@@ -427,26 +496,26 @@ struct ParsedHttpsUrl<'a> {
 }
 
 fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl<'_>, String> {
-    if url.chars().any(|c| c.is_whitespace() || c.is_control())
-        || url.contains('\\')
-        || url.contains('#')
-    {
-        return Err(format!("invalid characters in HTTPS URL: '{url}'"));
+    if url.chars().any(is_disallowed_url_char) || url.contains('\\') || url.contains('#') {
+        return Err(format!(
+            "invalid characters in HTTPS URL: '{}'",
+            redact_url(url)
+        ));
     }
     let rest = url
         .strip_prefix("https://")
-        .ok_or_else(|| format!("URL must use https:// scheme: '{url}'"))?;
+        .ok_or_else(|| format!("URL must use https:// scheme: '{}'", redact_url(url)))?;
     let (authority, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
     if authority.contains('@') || authority.contains('?') {
-        return Err(format!("invalid authority in '{url}'"));
+        return Err(format!("invalid authority in '{}'", redact_url(url)));
     }
     let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
         let bracket_end = after_open
             .find(']')
-            .ok_or_else(|| format!("invalid IPv6 host in '{url}'"))?;
+            .ok_or_else(|| format!("invalid IPv6 host in '{}'", redact_url(url)))?;
         let h = &after_open[..bracket_end];
         let after_bracket = &after_open[bracket_end + 1..];
         let p = if after_bracket.is_empty() {
@@ -454,29 +523,29 @@ fn parse_https_url(url: &str) -> Result<ParsedHttpsUrl<'_>, String> {
         } else if let Some(p_str) = after_bracket.strip_prefix(':') {
             p_str
                 .parse::<u16>()
-                .map_err(|_| format!("invalid port in '{url}'"))?
+                .map_err(|_| format!("invalid port in '{}'", redact_url(url)))?
         } else {
-            return Err(format!("invalid IPv6 authority in '{url}'"));
+            return Err(format!("invalid IPv6 authority in '{}'", redact_url(url)));
         };
         (h, p)
     } else {
         if authority.contains('[') || authority.contains(']') {
-            return Err(format!("invalid bracket in host of '{url}'"));
+            return Err(format!("invalid bracket in host of '{}'", redact_url(url)));
         }
         if let Some((h, p_str)) = authority.rsplit_once(':') {
             if h.contains(':') {
-                return Err(format!("unbracketed IPv6 host in '{url}'"));
+                return Err(format!("unbracketed IPv6 host in '{}'", redact_url(url)));
             }
             let p = p_str
                 .parse::<u16>()
-                .map_err(|_| format!("invalid port in '{url}'"))?;
+                .map_err(|_| format!("invalid port in '{}'", redact_url(url)))?;
             (h, p)
         } else {
             (authority, 443)
         }
     };
     if host.is_empty() {
-        return Err(format!("empty host in '{url}'"));
+        return Err(format!("empty host in '{}'", redact_url(url)));
     }
     Ok(ParsedHttpsUrl { host, port, path })
 }
@@ -611,7 +680,7 @@ struct PoolKey {
 }
 
 struct PooledStream {
-    stream: StreamOwned<ClientConnection, TcpStream>,
+    stream: TlsStream,
     idle_since: Instant,
 }
 
@@ -632,7 +701,7 @@ impl ConnectionPool {
         }
     }
 
-    fn take(&self, key: &PoolKey) -> Option<StreamOwned<ClientConnection, TcpStream>> {
+    fn take(&self, key: &PoolKey) -> Option<TlsStream> {
         if self.max_idle_per_origin == 0 {
             return None;
         }
@@ -654,7 +723,7 @@ impl ConnectionPool {
         picked
     }
 
-    fn put(&self, key: PoolKey, stream: StreamOwned<ClientConnection, TcpStream>) {
+    fn put(&self, key: PoolKey, stream: TlsStream) {
         if self.max_idle_per_origin == 0 || self.max_idle_total == 0 {
             return;
         }
@@ -917,7 +986,8 @@ impl HttpsClient {
                 };
                 if !loc.starts_with("https://") {
                     return Err(HttpsGetError::TlsVerificationFailed(format!(
-                        "refusing non-HTTPS redirect to '{loc}'"
+                        "refusing non-HTTPS redirect to '{}'",
+                        redact_url(&loc)
                     )));
                 }
                 let next_parsed =
@@ -927,7 +997,8 @@ impl HttpsClient {
                         || next_parsed.port != initial_origin.port)
                 {
                     return Err(HttpsGetError::TlsVerificationFailed(format!(
-                        "refusing cross-origin HTTPS redirect to '{loc}'"
+                        "refusing cross-origin HTTPS redirect to '{}'",
+                        redact_url(&loc)
                     )));
                 }
                 current_url = loc;
@@ -1070,25 +1141,27 @@ fn dial_tls_stream(
     proxy_mode: &ProxyMode,
     connect_timeout: Duration,
     idle_read_timeout: Duration,
-) -> Result<StreamOwned<ClientConnection, TcpStream>, HttpsGetError> {
+) -> Result<TlsStream, HttpsGetError> {
     let server_name = ServerName::try_from(host.to_string())
         .map_err(|e| HttpsGetError::TlsVerificationFailed(format!("invalid TLS host: {e}")))?;
 
     let connect_deadline = Instant::now() + connect_timeout;
-    let tcp = match proxy_mode {
+    let transport = match proxy_mode {
         ProxyMode::HttpProxy(proxy_url) => {
-            connect_via_http_proxy(proxy_url, host, port, connect_deadline)?
+            connect_via_http_proxy(proxy_url, host, port, client_cfg, connect_deadline)?
         }
-        ProxyMode::Direct => connect_tcp_bounded(host, port, connect_deadline)?,
+        ProxyMode::Direct => {
+            TransportStream::Plain(connect_tcp_bounded(host, port, connect_deadline)?)
+        }
     };
 
     // Reset socket timeouts to the full idle read timeout for TLS handshake + body reads.
-    let _ = tcp.set_read_timeout(Some(idle_read_timeout));
-    let _ = tcp.set_write_timeout(Some(idle_read_timeout));
+    let _ = transport.set_read_timeout(Some(idle_read_timeout));
+    let _ = transport.set_write_timeout(Some(idle_read_timeout));
 
     let conn = ClientConnection::new(Arc::clone(client_cfg), server_name)
         .map_err(|e| HttpsGetError::TlsVerificationFailed(e.to_string()))?;
-    Ok(StreamOwned::new(conn, tcp))
+    Ok(StreamOwned::new(conn, transport))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1102,7 +1175,7 @@ fn send_get_and_read_status_line(
     connect_timeout: Duration,
     idle_read_timeout: Duration,
     request_bytes: &[u8],
-) -> Result<(BufReader<StreamOwned<ClientConnection, TcpStream>>, String), HttpsGetError> {
+) -> Result<(BufReader<TlsStream>, String), HttpsGetError> {
     let mut attempt_reused = pool.take(pool_key);
     for _attempt in 0..2 {
         let (mut tls, reused) = if let Some(pooled) = attempt_reused.take() {
@@ -1210,50 +1283,203 @@ fn connect_tcp_bounded(
     Err(last_err)
 }
 
-fn connect_via_http_proxy(
-    proxy_url: &str,
-    target_host: &str,
-    target_port: u16,
-    deadline: Instant,
-) -> Result<TcpStream, HttpsGetError> {
-    let stripped = proxy_url
-        .strip_prefix("http://")
-        .or_else(|| proxy_url.strip_prefix("https://"))
-        .unwrap_or(proxy_url);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProxyScheme {
+    Http,
+    Https,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedProxyUrl<'a> {
+    scheme: ProxyScheme,
+    userinfo: Option<&'a str>,
+    host: &'a str,
+    port: u16,
+}
+
+fn parse_proxy_url(proxy_url: &str) -> Result<ParsedProxyUrl<'_>, HttpsGetError> {
+    let (scheme, stripped) = if let Some(rest) = proxy_url.strip_prefix("http://") {
+        (ProxyScheme::Http, rest)
+    } else if let Some(rest) = proxy_url.strip_prefix("https://") {
+        (ProxyScheme::Https, rest)
+    } else {
+        return Err(HttpsGetError::Network(format!(
+            "unsupported proxy scheme in '{}'; expected http:// or https://",
+            redact_proxy_url(proxy_url)
+        )));
+    };
+
+    if stripped.chars().any(is_disallowed_url_char) {
+        return Err(HttpsGetError::Network(format!(
+            "proxy URL contains disallowed control or whitespace character: '{}'",
+            redact_proxy_url(proxy_url)
+        )));
+    }
+
     let authority = stripped.split('/').next().unwrap_or(stripped);
+    if authority.contains('#') || authority.contains('?') {
+        return Err(HttpsGetError::Network(format!(
+            "proxy URL authority contains disallowed character: '{}'",
+            redact_proxy_url(proxy_url)
+        )));
+    }
+
     let (userinfo, hostport) = match authority.rsplit_once('@') {
         Some((u, hp)) => (Some(u), hp),
         None => (None, authority),
     };
-    let (proxy_host, proxy_port) = match hostport.rsplit_once(':') {
-        Some((h, p)) => (h, p.parse::<u16>().unwrap_or(8080)),
-        None => (hostport, 8080),
+
+    let default_port = match scheme {
+        ProxyScheme::Http => 8080,
+        ProxyScheme::Https => 443,
     };
 
-    let mut stream = connect_tcp_bounded(proxy_host, proxy_port, deadline)?;
+    let (host, port) = if let Some(bracket_end) = hostport.find(']') {
+        let h = hostport
+            .strip_prefix('[')
+            .and_then(|s| s.get(..bracket_end - 1))
+            .ok_or_else(|| {
+                HttpsGetError::Network(format!(
+                    "invalid IPv6 proxy host in '{}'",
+                    redact_proxy_url(proxy_url)
+                ))
+            })?;
+        let after_bracket = hostport.get(bracket_end + 1..).unwrap_or("");
+        let p = if after_bracket.is_empty() {
+            default_port
+        } else if let Some(p_str) = after_bracket.strip_prefix(':') {
+            p_str.parse::<u16>().map_err(|_| {
+                HttpsGetError::Network(format!(
+                    "invalid proxy port in '{}'",
+                    redact_proxy_url(proxy_url)
+                ))
+            })?
+        } else {
+            return Err(HttpsGetError::Network(format!(
+                "invalid IPv6 proxy authority in '{}'",
+                redact_proxy_url(proxy_url)
+            )));
+        };
+        (h, p)
+    } else if let Some((h, p_str)) = hostport.rsplit_once(':') {
+        let p = p_str.parse::<u16>().map_err(|_| {
+            HttpsGetError::Network(format!(
+                "invalid proxy port in '{}'",
+                redact_proxy_url(proxy_url)
+            ))
+        })?;
+        (h, p)
+    } else {
+        (hostport, default_port)
+    };
+
+    if host.is_empty() {
+        return Err(HttpsGetError::Network(format!(
+            "empty proxy host in '{}'",
+            redact_proxy_url(proxy_url)
+        )));
+    }
+
+    Ok(ParsedProxyUrl {
+        scheme,
+        userinfo,
+        host,
+        port,
+    })
+}
+
+fn classify_proxy_io_error(context: &str, err: &io::Error) -> HttpsGetError {
+    match classify_io_get_error(err) {
+        HttpsGetError::TlsVerificationFailed(m) => {
+            HttpsGetError::TlsVerificationFailed(format!("{context}: {m}"))
+        }
+        HttpsGetError::Timeout(m) => HttpsGetError::Timeout(format!("{context}: {m}")),
+        HttpsGetError::Network(m) => HttpsGetError::Network(format!("{context}: {m}")),
+        HttpsGetError::HttpStatus(c) => HttpsGetError::HttpStatus(c),
+    }
+}
+
+fn connect_via_http_proxy(
+    proxy_url: &str,
+    target_host: &str,
+    target_port: u16,
+    client_cfg: &Arc<ClientConfig>,
+    deadline: Instant,
+) -> Result<TransportStream, HttpsGetError> {
+    let parsed_proxy = parse_proxy_url(proxy_url)?;
+    if target_host.is_empty() || target_host.chars().any(is_disallowed_url_char) {
+        return Err(HttpsGetError::Network(
+            "invalid target host for proxy CONNECT".to_string(),
+        ));
+    }
+
+    let tcp = connect_tcp_bounded(parsed_proxy.host, parsed_proxy.port, deadline)?;
+    let mut transport = match parsed_proxy.scheme {
+        ProxyScheme::Http => TransportStream::Plain(tcp),
+        ProxyScheme::Https => {
+            let proxy_server_name =
+                ServerName::try_from(parsed_proxy.host.to_string()).map_err(|e| {
+                    HttpsGetError::TlsVerificationFailed(format!("invalid TLS proxy host: {e}"))
+                })?;
+            let proxy_conn = ClientConnection::new(Arc::clone(client_cfg), proxy_server_name)
+                .map_err(|e| HttpsGetError::TlsVerificationFailed(e.to_string()))?;
+            let mut proxy_tls = StreamOwned::new(proxy_conn, tcp);
+            // Complete and verify the proxy TLS handshake before formatting or sending CONNECT
+            // and Proxy-Authorization credentials.
+            while proxy_tls.conn.is_handshaking() {
+                proxy_tls
+                    .conn
+                    .complete_io(&mut proxy_tls.sock)
+                    .map_err(|e| classify_proxy_io_error("HTTPS proxy TLS handshake failed", &e))?;
+            }
+            TransportStream::ProxyTls(Box::new(proxy_tls))
+        }
+    };
+
     let mut req = format!(
         "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
     );
-    if let Some(creds) = userinfo {
+    if let Some(creds) = parsed_proxy.userinfo {
         req.push_str("Proxy-Authorization: Basic ");
         req.push_str(&base64_encode(creds.as_bytes()));
         req.push_str("\r\n");
     }
     req.push_str("\r\n");
-    stream
+    transport
         .write_all(req.as_bytes())
-        .map_err(|e| HttpsGetError::Network(format!("proxy CONNECT write failed: {e}")))?;
+        .and_then(|()| transport.flush())
+        .map_err(|e| classify_proxy_io_error("proxy CONNECT write failed", &e))?;
 
-    let mut reader = BufReader::new(
-        stream
-            .try_clone()
-            .map_err(|e| HttpsGetError::Network(e.to_string()))?,
-    );
-    let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .map_err(|e| HttpsGetError::Network(format!("proxy CONNECT read failed: {e}")))?;
-    let status_code = parse_http_status(&status_line).ok_or_else(|| {
+    // Read proxy response headers byte-by-byte directly from `transport` so zero bytes of the
+    // tunneled target TLS handshake are over-read into a temporary BufReader.
+    let mut raw_headers = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match transport.read(&mut byte) {
+            Ok(0) => {
+                return Err(HttpsGetError::Network(
+                    "unexpected EOF reading proxy CONNECT response".to_string(),
+                ));
+            }
+            Ok(_) => {
+                raw_headers.push(byte[0]);
+                if raw_headers.len() > MAX_PROXY_HEADER_BYTES {
+                    return Err(HttpsGetError::Network(
+                        "proxy CONNECT response headers exceeded 16 KiB limit".to_string(),
+                    ));
+                }
+                if raw_headers.ends_with(b"\r\n\r\n") || raw_headers.ends_with(b"\n\n") {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(classify_proxy_io_error("proxy CONNECT read failed", &e)),
+        }
+    }
+
+    let header_text = String::from_utf8_lossy(&raw_headers);
+    let status_line = header_text.lines().next().unwrap_or("");
+    let status_code = parse_http_status(status_line).ok_or_else(|| {
         HttpsGetError::Network(format!(
             "invalid proxy CONNECT response: {}",
             status_line.trim()
@@ -1264,17 +1490,7 @@ fn connect_via_http_proxy(
             "proxy CONNECT rejected with HTTP {status_code}"
         )));
     }
-    let mut hdr = String::new();
-    loop {
-        hdr.clear();
-        let n = reader
-            .read_line(&mut hdr)
-            .map_err(|e| HttpsGetError::Network(format!("proxy header read failed: {e}")))?;
-        if n == 0 || hdr == "\r\n" || hdr == "\n" {
-            break;
-        }
-    }
-    Ok(stream)
+    Ok(transport)
 }
 
 /// Performs a strict-TLS HTTPS `GET` returning an owning streaming reader (preserving all buffered
@@ -1342,17 +1558,17 @@ pub fn probe_https_head(
 
     let deadline = Instant::now() + timeout;
     let proxy_env = ProxyEnv::from_env();
-    let tcp_res = if !proxy_env.bypasses_host(parsed.host)
+    let transport_res = if !proxy_env.bypasses_host(parsed.host)
         && let Some(proxy_url) = proxy_env
             .https_proxy
             .as_deref()
             .or(proxy_env.http_proxy.as_deref())
     {
-        connect_via_http_proxy(proxy_url, parsed.host, parsed.port, deadline)
+        connect_via_http_proxy(proxy_url, parsed.host, parsed.port, &client_cfg, deadline)
     } else {
-        connect_tcp_bounded(parsed.host, parsed.port, deadline)
+        connect_tcp_bounded(parsed.host, parsed.port, deadline).map(TransportStream::Plain)
     };
-    let tcp = match tcp_res {
+    let transport = match transport_res {
         Ok(s) => s,
         Err(HttpsGetError::TlsVerificationFailed(m)) => {
             return HttpsProbeOutcome::TlsVerificationFailed(m);
@@ -1370,7 +1586,7 @@ pub fn probe_https_head(
         Err(e) => return HttpsProbeOutcome::TlsVerificationFailed(e.to_string()),
     };
 
-    let mut tls = StreamOwned::new(conn, tcp);
+    let mut tls = StreamOwned::new(conn, transport);
     let req = format!(
         "HEAD {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: nixi/{}\r\nConnection: close\r\n\r\n",
         parsed.path,
@@ -2092,6 +2308,491 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(err, HttpsGetError::TlsVerificationFailed(_)));
+    }
+
+    #[test]
+    fn parse_https_url_rejects_control_chars_whitespace_and_fragments() {
+        let bad_urls = [
+            "https://example.com/ok HTTP/1.1\r\nX-Test-Injected: yes\r\n",
+            "https://example.com/path\r\nX-Injected: 1",
+            "https://example.com/path\r",
+            "https://example.com/path\n",
+            "https://example.com/path with space",
+            "https://example.com/path\twith\ttab",
+            "https://example.com/path\0nul",
+            "https://example.com/path\x7fdel",
+            "https://example.com/path\u{0085}nel",
+            "https://example.com/path\u{00a0}nbsp",
+            "https://example.com/path#fragment",
+            "https://example.com#fragment",
+            "https://example.com?query-without-slash",
+            "https://bad host.example.com/ok",
+            "https://bad\r\nhost.example.com/ok",
+            "https://[::1]trailing/ok",
+            "http://example.com/ok",
+            "https:///empty-host",
+        ];
+        for bad in bad_urls {
+            assert!(
+                parse_https_url(bad).is_err(),
+                "expected parse_https_url to reject {bad:?}"
+            );
+        }
+
+        let parsed = parse_https_url("https://example.com:8443/a/b?k=v&x=1").unwrap();
+        assert_eq!(parsed.host, "example.com");
+        assert_eq!(parsed.port, 8443);
+        assert_eq!(parsed.path, "/a/b?k=v&x=1");
+
+        let ipv6 = parse_https_url("https://[::1]:9443/v1").unwrap();
+        assert_eq!(ipv6.host, "::1");
+        assert_eq!(ipv6.port, 9443);
+        assert_eq!(ipv6.path, "/v1");
+
+        let bare = parse_https_url("https://cache.nixos.org").unwrap();
+        assert_eq!(bare.host, "cache.nixos.org");
+        assert_eq!(bare.port, 443);
+        assert_eq!(bare.path, "/");
+    }
+
+    #[test]
+    fn parse_proxy_url_validates_scheme_chars_and_redacts_credentials() {
+        let bad_proxies = [
+            "socks5://user:supersecret@127.0.0.1:1080",
+            "127.0.0.1:8080",
+            "user:supersecret@127.0.0.1:8080",
+            "http://user:super\rsecret@127.0.0.1:8080",
+            "https://user:super secret@127.0.0.1:8443",
+            "https://bad host:8443",
+            "https://127.0.0.1:84 43",
+            "http://127.0.0.1:notaport",
+            "https://127.0.0.1:8443\r\nX-Injected: 1",
+            "https://[::1]junk",
+            "https://",
+        ];
+        for bad in bad_proxies {
+            let err = parse_proxy_url(bad).unwrap_err();
+            let msg = format!("{err:?}");
+            assert!(
+                !msg.contains("supersecret") && !msg.contains("super\rsecret"),
+                "proxy error leaked raw credentials for {bad:?}: {msg}"
+            );
+        }
+
+        let http_p = parse_proxy_url("http://alice:pw@127.0.0.1").unwrap();
+        assert_eq!(http_p.scheme, ProxyScheme::Http);
+        assert_eq!(http_p.userinfo, Some("alice:pw"));
+        assert_eq!(http_p.host, "127.0.0.1");
+        assert_eq!(http_p.port, 8080);
+
+        let https_p = parse_proxy_url("https://alice:pw@proxy.example.com").unwrap();
+        assert_eq!(https_p.scheme, ProxyScheme::Https);
+        assert_eq!(https_p.userinfo, Some("alice:pw"));
+        assert_eq!(https_p.host, "proxy.example.com");
+        assert_eq!(https_p.port, 443);
+
+        let https_v6 = parse_proxy_url("https://[::1]:8443").unwrap();
+        assert_eq!(https_v6.scheme, ProxyScheme::Https);
+        assert_eq!(https_v6.host, "::1");
+        assert_eq!(https_v6.port, 8443);
+    }
+
+    #[test]
+    fn redirect_location_validation_rejects_malformed_urls() {
+        let port_cell = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let port_bg = Arc::clone(&port_cell);
+        let target_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&target_hits);
+
+        let server = KeepAliveTestServer::start(move |req, _conn_id, tls| {
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let p = port_bg.load(std::sync::atomic::Ordering::Acquire);
+            if path == "/redir-space" {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{p}/ok HTTP/1.1\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                );
+                let _ = tls.write_all(resp.as_bytes());
+            } else if path == "/redir-frag" {
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: https://127.0.0.1:{p}/ok#frag\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                );
+                let _ = tls.write_all(resp.as_bytes());
+            } else {
+                hits_bg.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let _ = tls.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                );
+            }
+            let _ = tls.flush();
+            true
+        });
+        port_cell.store(server.port, std::sync::atomic::Ordering::Release);
+
+        let client = HttpsClient::new();
+        let base = format!("https://127.0.0.1:{}", server.port);
+
+        for path in ["/redir-space", "/redir-frag"] {
+            let err = client
+                .get_bytes(
+                    &format!("{base}{path}"),
+                    Some(&server.ca_path),
+                    Duration::from_secs(3),
+                    Duration::from_secs(3),
+                    1024,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, HttpsGetError::TlsVerificationFailed(_)),
+                "expected malformed redirect {path} to fail with TlsVerificationFailed, got {err:?}"
+            );
+        }
+        assert_eq!(
+            target_hits.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "malformed redirect target must never be requested"
+        );
+    }
+
+    fn make_test_ca_and_server_cfg() -> (String, Arc<ServerConfig>, Arc<ClientConfig>) {
+        ensure_ring_provider();
+        let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate().unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_pem = ca_cert.pem();
+
+        let leaf_params =
+            CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).unwrap();
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_cert = leaf_params.signed_by(&leaf_key, &ca_cert, &ca_key).unwrap();
+
+        let cert_chain = vec![CertificateDer::from(leaf_cert.der().to_vec())];
+        let key_der = PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes()).unwrap();
+        let server_cfg = Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(cert_chain, key_der)
+                .unwrap(),
+        );
+
+        let mut root_store = RootCertStore::empty();
+        root_store
+            .add(CertificateDer::from(ca_cert.der().to_vec()))
+            .unwrap();
+        let client_cfg = Arc::new(
+            ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+        (ca_pem, server_cfg, client_cfg)
+    }
+
+    fn relay_bidirectional<S: Read + Write>(a: &mut S, b: &mut TcpStream) {
+        let mut buf_a = [0u8; 4096];
+        let mut buf_b = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            let mut progressed = false;
+            match a.read(&mut buf_a) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if b.write_all(&buf_a[..n]).is_err() || b.flush().is_err() {
+                        break;
+                    }
+                    progressed = true;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+            match b.read(&mut buf_b) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if a.write_all(&buf_b[..n]).is_err() || a.flush().is_err() {
+                        break;
+                    }
+                    progressed = true;
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+            if !progressed {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
+
+    #[test]
+    fn https_proxy_sends_tls_client_hello_never_plaintext_credentials() {
+        let (_ca_pem, _server_cfg, client_cfg) = make_test_ca_and_server_cfg();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let handle = thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 512];
+            let n = tcp.read(&mut buf).unwrap_or(0);
+            let _ = tx.send(buf[..n].to_vec());
+            // Close immediately without speaking TLS so client fails fast.
+        });
+
+        let proxy_url = format!("https://testuser:testpass@127.0.0.1:{port}");
+        let res = connect_via_http_proxy(
+            &proxy_url,
+            "example.com",
+            443,
+            &client_cfg,
+            Instant::now() + Duration::from_secs(3),
+        );
+        assert!(res.is_err(), "expected failure when proxy closes socket");
+
+        let wire = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        handle.join().unwrap();
+
+        assert!(
+            wire.len() >= 2 && wire[0] == 0x16 && wire[1] == 0x03,
+            "expected TLS ClientHello (0x16 0x03) on wire, got: {:?}",
+            &wire[..wire.len().min(32)]
+        );
+        let wire_lossy = String::from_utf8_lossy(&wire);
+        assert!(
+            !wire_lossy.contains("CONNECT")
+                && !wire_lossy.contains("Proxy-Authorization")
+                && !wire_lossy.contains("dGVzdHVzZXI6dGVzdHBhc3M="),
+            "plaintext proxy credentials or CONNECT appeared on wire!"
+        );
+    }
+
+    #[test]
+    fn https_proxy_tunnels_double_tls_and_rejects_untrusted_proxy_cert() {
+        let (_ca_pem, trusted_server_cfg, trusted_client_cfg) = make_test_ca_and_server_cfg();
+        let (_untrusted_pem, untrusted_server_cfg, _untrusted_client_cfg) =
+            make_test_ca_and_server_cfg();
+
+        // 1. Target HTTPS server signed by trusted CA.
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_cfg = Arc::clone(&trusted_server_cfg);
+        let target_handle = thread::spawn(move || {
+            let (mut tcp, _) = target_listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
+            let mut conn = rustls::ServerConnection::new(target_cfg).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut req_buf = [0u8; 512];
+            let n = tls.read(&mut req_buf).unwrap();
+            let req = String::from_utf8_lossy(&req_buf[..n]);
+            assert!(req.starts_with("GET /via-https-proxy HTTP/1.1"));
+            tls.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 22\r\nConnection: close\r\n\r\nhello-over-https-proxy",
+            )
+            .unwrap();
+            tls.flush().unwrap();
+        });
+
+        // 2. Trusted HTTPS proxy server: terminates outer TLS, checks CONNECT + Basic auth,
+        //    then relays raw target TLS bytes to target_port.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_cfg = Arc::clone(&trusted_server_cfg);
+        let (auth_tx, auth_rx) = std::sync::mpsc::channel::<String>();
+        let proxy_handle = thread::spawn(move || {
+            let (tcp, _) = proxy_listener.accept().unwrap();
+            let _ = tcp.set_nodelay(true);
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
+            let conn = rustls::ServerConnection::new(proxy_cfg).unwrap();
+            let mut proxy_tls = rustls::StreamOwned::new(conn, tcp);
+
+            let mut hdr = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                let n = proxy_tls.read(&mut b).unwrap();
+                assert!(n > 0);
+                hdr.push(b[0]);
+                if hdr.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let hdr_str = String::from_utf8_lossy(&hdr).to_string();
+            let _ = auth_tx.send(hdr_str);
+
+            let mut upstream = TcpStream::connect(("127.0.0.1", target_port)).unwrap();
+            let _ = upstream.set_nodelay(true);
+            let _ = upstream.set_read_timeout(Some(Duration::from_millis(20)));
+            let _ = upstream.set_write_timeout(Some(Duration::from_secs(3)));
+
+            proxy_tls
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            proxy_tls.flush().unwrap();
+
+            let _ = proxy_tls
+                .sock
+                .set_read_timeout(Some(Duration::from_millis(20)));
+            relay_bidirectional(&mut proxy_tls, &mut upstream);
+        });
+
+        let proxy_url = format!("https://testuser:testpass@127.0.0.1:{proxy_port}");
+        let mut tls_stream = dial_tls_stream(
+            &trusted_client_cfg,
+            "127.0.0.1",
+            target_port,
+            &ProxyMode::HttpProxy(proxy_url),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+
+        let req = format!(
+            "GET /via-https-proxy HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n"
+        );
+        tls_stream.write_all(req.as_bytes()).unwrap();
+        tls_stream.flush().unwrap();
+
+        let mut resp = Vec::new();
+        let _ = tls_stream.read_to_end(&mut resp);
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.ends_with("hello-over-https-proxy"),
+            "unexpected double-TLS response: {resp_str:?}"
+        );
+
+        let connect_hdr = auth_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(connect_hdr.contains(&format!("CONNECT 127.0.0.1:{target_port} HTTP/1.1")));
+        assert!(connect_hdr.contains("Proxy-Authorization: Basic dGVzdHVzZXI6dGVzdHBhc3M="));
+
+        drop(tls_stream);
+        target_handle.join().unwrap();
+        proxy_handle.join().unwrap();
+
+        // 3. Untrusted HTTPS proxy server: client must reject cert with TlsVerificationFailed
+        //    and never send CONNECT or Proxy-Authorization.
+        let bad_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bad_port = bad_listener.local_addr().unwrap().port();
+        let saw_app_data = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_bg = Arc::clone(&saw_app_data);
+        let bad_handle = thread::spawn(move || {
+            let (mut tcp, _) = bad_listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut conn = rustls::ServerConnection::new(untrusted_server_cfg).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut buf = [0u8; 256];
+            if let Ok(n) = tls.read(&mut buf)
+                && n > 0
+            {
+                saw_bg.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+
+        let bad_proxy_url = format!("https://testuser:testpass@127.0.0.1:{bad_port}");
+        let err = match connect_via_http_proxy(
+            &bad_proxy_url,
+            "127.0.0.1",
+            target_port,
+            &trusted_client_cfg,
+            Instant::now() + Duration::from_secs(3),
+        ) {
+            Ok(_) => panic!("expected untrusted HTTPS proxy to fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, HttpsGetError::TlsVerificationFailed(_)),
+            "expected TlsVerificationFailed for untrusted proxy cert, got: {err:?}"
+        );
+        bad_handle.join().unwrap();
+        assert!(
+            !saw_app_data.load(std::sync::atomic::Ordering::Acquire),
+            "untrusted HTTPS proxy must never receive CONNECT or Proxy-Authorization"
+        );
+    }
+
+    #[test]
+    fn http_proxy_plaintext_connect_remains_compatible() {
+        let (_ca_pem, trusted_server_cfg, trusted_client_cfg) = make_test_ca_and_server_cfg();
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let target_handle = thread::spawn(move || {
+            let (mut tcp, _) = target_listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(3)));
+            let mut conn = rustls::ServerConnection::new(trusted_server_cfg).unwrap();
+            let mut tls = rustls::Stream::new(&mut conn, &mut tcp);
+            let mut req_buf = [0u8; 512];
+            let _ = tls.read(&mut req_buf).unwrap();
+            tls.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nhttp-proxy",
+            )
+            .unwrap();
+            tls.flush().unwrap();
+        });
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+        let proxy_handle = thread::spawn(move || {
+            let (mut client_tcp, _) = proxy_listener.accept().unwrap();
+            let _ = client_tcp.set_nodelay(true);
+            let _ = client_tcp.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut hdr = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                let n = client_tcp.read(&mut b).unwrap();
+                assert!(n > 0);
+                hdr.push(b[0]);
+                if hdr.ends_with(b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let mut upstream = TcpStream::connect(("127.0.0.1", target_port)).unwrap();
+            let _ = upstream.set_nodelay(true);
+            let _ = upstream.set_read_timeout(Some(Duration::from_millis(20)));
+            let _ = client_tcp.set_read_timeout(Some(Duration::from_millis(20)));
+            client_tcp
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            client_tcp.flush().unwrap();
+            relay_bidirectional(&mut client_tcp, &mut upstream);
+        });
+
+        let proxy_url = format!("http://127.0.0.1:{proxy_port}");
+        let mut tls_stream = dial_tls_stream(
+            &trusted_client_cfg,
+            "127.0.0.1",
+            target_port,
+            &ProxyMode::HttpProxy(proxy_url),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+        )
+        .unwrap();
+
+        let req = format!(
+            "GET /via-http-proxy HTTP/1.1\r\nHost: 127.0.0.1:{target_port}\r\nConnection: close\r\n\r\n"
+        );
+        tls_stream.write_all(req.as_bytes()).unwrap();
+        tls_stream.flush().unwrap();
+
+        let mut resp = Vec::new();
+        let _ = tls_stream.read_to_end(&mut resp);
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.ends_with("http-proxy"), "got: {resp_str:?}");
+
+        drop(tls_stream);
+        target_handle.join().unwrap();
+        proxy_handle.join().unwrap();
     }
 
     #[test]
